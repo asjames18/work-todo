@@ -129,13 +129,19 @@ class Cache(unittest.TestCase):
         self.clock.t += 2
         self.assertTrue(self.cal.refresh(self.cfg, wait=True))
         self.assertEqual(len(self.r.calls), 2)
-        self.assertEqual(self.r.calls[0], ("fetch", {"WTD_DAYS": 1}))
+        self.assertEqual(self.r.calls[0][0], "fetch")
+        self.assertEqual(self.r.calls[0][1]["WTD_DAYS"], "1")
+        self.assertEqual(self.r.calls[0][1]["WTD_FROM"], TODAY)
+        self.assertEqual(self.r.calls[0][1]["WTD_TO"], TODAY)
 
     def test_force_and_days_change_refetch(self):
         self.cal.refresh(self.cfg, wait=True)
         self.assertTrue(self.cal.refresh(self.cfg, force=True, wait=True))
         self.assertTrue(self.cal.refresh({"enabled": True, "days": 3}, wait=True))
-        self.assertEqual(self.r.calls[-1], ("fetch", {"WTD_DAYS": 3}))
+        self.assertEqual(self.r.calls[-1][0], "fetch")
+        self.assertEqual(self.r.calls[-1][1]["WTD_DAYS"], "3")
+        self.assertEqual(self.r.calls[-1][1]["WTD_FROM"], TODAY)
+        self.assertEqual(self.r.calls[-1][1]["WTD_TO"], (dt.date.today() + dt.timedelta(days=2)).isoformat())
 
     def test_busy_keeps_last_list(self):
         self.cal.refresh(self.cfg, wait=True)
@@ -307,12 +313,15 @@ class App(unittest.TestCase):
             return []
 
     def test_state_through_fake_powershell(self):
-        self.app._cal.refresh(self.app._cal_cfg(), wait=True)
+        s, e = C.primary_range()
+        self.app._cal.refresh(self.app._cal_cfg(), start=s, end=e, wait=True)
         st = self.app.calendar_state()
         self.assertTrue(st["available"])
-        self.assertEqual([m["subject"] for m in st["items"]], ["Team standup", "Budget review"])   # canceled one skipped
-        self.assertEqual(st["items"][0]["provider"], "teams")
-        self.assertEqual(self.calls()[0]["env"]["WTD_DAYS"], "1")
+        self.assertEqual([m["subject"] for m in st["today_items"]], ["Team standup", "Budget review"])   # canceled one skipped
+        self.assertEqual(st["today_items"][0]["provider"], "teams")
+        env0 = self.calls()[0]["env"]
+        self.assertEqual(env0["WTD_FROM"], s.isoformat())
+        self.assertEqual(env0["WTD_TO"], e.isoformat())
         # no meeting subjects on disk
         for f in os.listdir(self.tmp):
             if f.endswith(".json"):
@@ -328,8 +337,9 @@ class App(unittest.TestCase):
         self.assertNotIn("calendar", self.app.load_data()["tasks"][0])
 
     def test_add_as_task(self):
-        self.app._cal.refresh(self.app._cal_cfg(), wait=True)
-        m = self.app.calendar_state()["items"][1]
+        s, e = C.primary_range()
+        self.app._cal.refresh(self.app._cal_cfg(), start=s, end=e, wait=True)
+        m = self.app.calendar_state()["today_items"][1]
         title = self.app.todo_calendar.meeting_task_title(m, "prep")
         self.assertEqual(title, "Prep for: Budget review (3:00 PM)")
         out = self.app.calendar_task({"meeting_id": m["id"], "action": {"type": "add_task", "title": title, "project_id": "p1",
@@ -403,7 +413,10 @@ class Http(unittest.TestCase):
             threading.Event().wait(0.05)
             code, st = self.req("/api/calendar")
         self.assertTrue(st["available"])
-        self.assertEqual(len(st["items"]), 2)
+        self.assertGreaterEqual(len(st["items"]), 2)
+        self.assertEqual([m["subject"] for m in st["today_items"]], ["Team standup", "Budget review"])
+        self.assertIn("from", st)
+        self.assertIn("stats", st)
 
     def test_post_needs_header_and_html_has_card(self):
         r = urllib.request.Request(self.base + "/api/calendar/refresh", data=b"{}", headers={"Host": self.base[7:]}, method="POST")
@@ -414,12 +427,172 @@ class Http(unittest.TestCase):
             html = resp.read().decode()
         self.assertIn("Today's meetings", html)
         self.assertIn('id="sCalSec"', html)
-        self.assertIn("v8.1.0", html)
+        self.assertIn("v8.2.0", html)
 
     def test_join_unknown_meeting(self):
         code, j = self.req("/api/calendar/join", {"id": "nope"})
         self.assertEqual(code, 400)
         self.assertIn("join link", j["error"])
+
+
+# ------------------------------------------------------------------ ranges, grouping, weekly stats
+class Ranges(unittest.TestCase):
+    def test_parse_fetch_range(self):
+        t = dt.date(2026, 11, 18)  # Wednesday
+        self.assertEqual(C.parse_fetch_range(1, today=t), (t, t))
+        self.assertEqual(C.parse_fetch_range(7, today=t), (t, t + dt.timedelta(days=6)))
+        self.assertEqual(C.parse_fetch_range(start="2026-11-16", end="2026-11-22"), (dt.date(2026, 11, 16), dt.date(2026, 11, 22)))
+        self.assertEqual(C.parse_fetch_range(start="2026-11-22", end="2026-11-16")[0], dt.date(2026, 11, 16))  # swapped
+        s, e = C.parse_fetch_range(start="2026-11-01", end="2026-11-30")
+        self.assertEqual((e - s).days, 13)  # capped at 14 inclusive
+        self.assertEqual(C.parse_fetch_range(99, today=t)[1], t + dt.timedelta(days=13))
+        self.assertEqual(C.fetch_env(t, t + dt.timedelta(days=6)),
+                         {"WTD_FROM": "2026-11-18", "WTD_TO": "2026-11-24", "WTD_DAYS": "7"})
+
+    def test_primary_and_week_bounds(self):
+        wed = dt.date(2026, 11, 18)
+        mon, end = C.primary_range(wed)
+        self.assertEqual(mon, dt.date(2026, 11, 16))  # Monday
+        self.assertEqual(end, dt.date(2026, 11, 25))  # today + 7
+        self.assertEqual(C.week_bounds(0, wed), (dt.date(2026, 11, 16), dt.date(2026, 11, 22)))
+        self.assertEqual(C.week_bounds(-1, wed), (dt.date(2026, 11, 9), dt.date(2026, 11, 15)))
+
+
+class Grouping(unittest.TestCase):
+    def test_parse_meetings_multi_day_sort(self):
+        tm = (dt.date.today() + dt.timedelta(days=1)).isoformat()
+        tw = (dt.date.today() + dt.timedelta(days=2)).isoformat()
+        res = {"state": "ok", "items": [
+            item(subject="Later standup", start=tw + "T09:00:00", end=tw + "T09:30:00"),
+            item(subject="Today review", start=TODAY + "T15:00:00", end=TODAY + "T16:00:00"),
+            item(subject="Tomorrow plan", start=tm + "T10:00:00", end=tm + "T11:00:00",
+                 urls=["https://meet.google.com/abc-defg-hij"]),
+            item(subject="Holiday", all_day=True, start=TODAY + "T00:00:00", end=TODAY + "T00:00:00"),
+        ]}
+        out = C.parse_meetings(res)
+        self.assertEqual([m["subject"] for m in out], ["Holiday", "Today review", "Tomorrow plan", "Later standup"])
+        self.assertEqual(out[2]["provider"], "meet")
+
+    def test_group_by_day(self):
+        tm = (dt.date.today() + dt.timedelta(days=1)).isoformat()
+        items = C.parse_meetings({"items": [
+            item(subject="A", start=TODAY + "T09:00:00", end=TODAY + "T10:00:00"),
+            item(subject="B", start=TODAY + "T15:00:00", end=TODAY + "T16:00:00"),
+            item(subject="C", start=tm + "T10:00:00", end=tm + "T11:00:00"),
+        ]})
+        g = C.group_by_day(items)
+        self.assertEqual([x["date"] for x in g], [TODAY, tm])
+        self.assertEqual(g[0]["label"], "Today")
+        self.assertEqual(g[1]["label"], "Tomorrow")
+        self.assertEqual([m["subject"] for m in g[0]["items"]], ["A", "B"])
+        self.assertEqual([m["subject"] for m in g[1]["items"]], ["C"])
+
+    def test_meetings_on_and_between(self):
+        tm = dt.date.today() + dt.timedelta(days=1)
+        items = C.parse_meetings({"items": [
+            item(subject="Today", start=TODAY + "T09:00:00", end=TODAY + "T11:00:00"),
+            item(subject="Tomorrow", start=tm.isoformat() + "T10:00:00", end=tm.isoformat() + "T11:00:00"),
+        ]})
+        self.assertEqual([m["subject"] for m in C.meetings_on(items)], ["Today"])
+        week = C.meetings_between(items, dt.date.today(), tm)
+        self.assertEqual([m["subject"] for m in week], ["Today", "Tomorrow"])
+        self.assertEqual(C.meetings_between(items, tm, tm)[0]["subject"], "Tomorrow")
+
+
+class WeeklyStats(unittest.TestCase):
+    def test_hours_count_and_all_day(self):
+        tm = (dt.date.today() + dt.timedelta(days=1)).isoformat()
+        items = C.parse_meetings({"items": [
+            item(subject="Standup", start=TODAY + "T09:00:00", end=TODAY + "T11:00:00"),          # 120 min
+            item(subject="Review", start=TODAY + "T15:00:00", end=TODAY + "T16:00:00"),          # 60 min
+            item(subject="Plan", start=tm + "T10:00:00", end=tm + "T10:30:00"),                  # 30 min
+            item(subject="Offsite", all_day=True, start=tm + "T00:00:00", end=tm + "T00:00:00"), # 0 min
+        ]})
+        st = C.week_stats(items, dt.date.today(), dt.date.today() + dt.timedelta(days=7))
+        self.assertEqual(st["count"], 4)
+        self.assertEqual(st["timed"], 3)
+        self.assertEqual(st["all_day"], 1)
+        self.assertEqual(st["minutes"], 210)
+        self.assertEqual(st["hours"], 3.5)
+        self.assertEqual(st["hours_label"], "3h 30m")
+        today_only = C.week_stats(items, dt.date.today(), dt.date.today())
+        self.assertEqual((today_only["count"], today_only["minutes"]), (2, 180))
+
+
+class CachePerRange(unittest.TestCase):
+    def setUp(self):
+        self.clock = Clock()
+        def answer(env):
+            day = env.get("WTD_FROM") or TODAY
+            return {"state": "ok", "items": [item(subject="On " + day, start=day + "T10:00:00", end=day + "T11:00:00")]}
+        self.r = Recorder({"fetch": answer})
+        self.cal = C.Calendar(runner=self.r, clock=self.clock)
+        self.cfg = {"enabled": True, "days": 1}
+
+    def test_ranges_are_cached_separately(self):
+        self.assertTrue(self.cal.refresh(self.cfg, wait=True))  # today only
+        week_end = dt.date.today() + dt.timedelta(days=6)
+        self.assertTrue(self.cal.refresh(self.cfg, start=dt.date.today(), end=week_end, wait=True))
+        self.assertEqual(len(self.r.calls), 2)
+        self.assertFalse(self.cal.refresh(self.cfg, wait=True))  # today still fresh
+        self.assertFalse(self.cal.refresh(self.cfg, start=dt.date.today(), end=week_end, wait=True))
+        self.assertEqual(len(self.r.calls), 2)
+        today_snap = self.cal.snapshot(self.cfg)
+        self.assertEqual([m["subject"] for m in today_snap["items"]], ["On " + TODAY])
+        week_snap = self.cal.snapshot(self.cfg, start=dt.date.today(), end=week_end)
+        self.assertEqual(week_snap["from"], TODAY)
+        self.assertEqual(week_snap["to"], week_end.isoformat())
+        self.assertEqual(week_snap["items"][0]["subject"], "On " + TODAY)
+
+    def test_wider_fresh_range_covers_a_subset(self):
+        week_end = dt.date.today() + dt.timedelta(days=6)
+        self.assertTrue(self.cal.refresh(self.cfg, start=dt.date.today(), end=week_end, wait=True))
+        self.assertEqual(len(self.r.calls), 1)
+        self.assertTrue(self.cal.fresh(start=dt.date.today(), end=dt.date.today()))
+        self.assertFalse(self.cal.refresh(self.cfg, wait=True))  # today is covered
+        self.assertEqual(len(self.r.calls), 1)
+        snap = self.cal.snapshot(self.cfg)  # days=1 -> today only, filtered from the week cache
+        self.assertEqual(snap["from"], TODAY)
+        self.assertEqual(snap["to"], TODAY)
+
+    def test_stale_range_refetches_only_that_range(self):
+        week_end = dt.date.today() + dt.timedelta(days=6)
+        self.cal.refresh(self.cfg, wait=True)
+        self.cal.refresh(self.cfg, start=dt.date.today(), end=week_end, wait=True)
+        self.clock.t += 301
+        self.assertTrue(self.cal.refresh(self.cfg, wait=True))
+        self.assertEqual(len(self.r.calls), 3)
+        self.assertEqual(self.r.calls[-1][1]["WTD_TO"], TODAY)
+
+
+class ReviewMeetings(unittest.TestCase):
+    def test_app_review_includes_meeting_stats(self):
+        tmp = tempfile.mkdtemp()
+        try:
+            app = load_app(tmp)
+            d = sample_data()
+            d["tasks"][0]["done"] = True
+            d["tasks"][0]["completed"] = TODAY + "T12:00:00"
+            d["tasks"].append({"id": "b" * 32, "project_id": "p1", "title": "Still open", "priority": "normal",
+                               "due": (dt.date.today() - dt.timedelta(days=1)).isoformat(), "due_time": "", "done": False,
+                               "created": TODAY + "T08:00:00", "completed": ""})
+            d["focus_log"] = [{"start": TODAY + "T09:00:00", "minutes": 45, "project_id": "p1", "task_id": "a" * 32}]
+            app.save_data(d)
+            mon, sun = C.week_bounds(0)
+            app._cal.refresh(app._cal_cfg(), start=mon, end=sun, wait=True)
+            meets = app.calendar_state(mon.isoformat(), sun.isoformat())["items"]
+            ctx = app.review_context(app.load_data(), mon.isoformat(), sun.isoformat(), meetings=meets)
+            self.assertGreaterEqual(ctx["meeting_count"], 2)
+            self.assertGreaterEqual(ctx["meeting_minutes"], 180)  # 09-11 + 15-16 today
+            self.assertIn("focus_total", ctx)
+            self.assertEqual(ctx["focus_total"], 45)
+            rec = app.local_review(ctx)
+            blob = " ".join([rec["headline"]] + rec["wins"] + rec["slipped"] + rec["next"])
+            self.assertRegex(blob, r"(?i)meeting")
+            self.assertTrue(any("h" in w or "m" in w for w in rec["wins"]))
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
 
 
 if __name__ == "__main__":

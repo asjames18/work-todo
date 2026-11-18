@@ -25,13 +25,13 @@ Requirements: Windows 10 or 11 (64-bit), an internet connection for the first in
 | Feature | Shortcut |
 | --- | --- |
 | Dashboard: today at a glance, plus a brief | Ctrl+D, or G then D |
-| Today's meetings from Outlook, with a Join button for Teams / Zoom / Meet / Webex | M on the dashboard, or G then M |
+| Outlook meetings on Today, Upcoming (the week) and the dashboard, with a Join button for Teams / Zoom / Meet / Webex | M, or G then M; Enter to join, A to add as a task |
 | Put a task on your Outlook calendar (private, no invitations sent), or remove it again | C on a selected task |
 | New task / new note | N / Shift+N |
 | Quick add from anywhere in Windows (even with the app closed) | Ctrl+Alt+N |
 | Recurring tasks (daily, weekdays, weekly on a day, monthly on day N) | Y on a selected task, or the Repeat box when adding |
 | Focus timer (25/5 Pomodoro, adjustable) with time logged per task and project | F on a selected task, Shift+F pause, Ctrl+Shift+F stop |
-| Weekly review: done, slipped, next week, time per project, AI recap | G then W ([ and ] change week, A = AI recap) |
+| Weekly review: done, slipped, the week's meetings and hours, focus time, AI recap | G then W ([ and ] change week, A = AI recap) |
 | Back up everything to one file / restore | Ctrl+Shift+E / Ctrl+Shift+O |
 | Light / dark theme, accent colours | Ctrl+Shift+L / Ctrl+Shift+K |
 | All shortcuts, and a replayable tour | ? (then T for the tour) |
@@ -40,7 +40,7 @@ Requirements: Windows 10 or 11 (64-bit), an internet connection for the first in
 ## Optional extras
 
 - **Outlook inbox:** shows emails sent to you from **classic Outlook**, read-only, so you can make them tasks in one click. Nothing is ever sent, moved, deleted or marked read.
-- **Outlook calendar (new in 8.1):** today's meetings on the dashboard with **Join**, **Add as task** for prep or follow-up, and **Add to calendar** on any task. Appointments it adds are private (no attendees, so no invitations), and it only ever removes appointments it added itself. Uses classic Outlook signed in on this PC; if it isn't there, the card stays hidden.
+- **Outlook calendar (8.1–8.2):** meetings from classic Outlook appear on **Today** (alongside tasks, sorted by time), **Upcoming** (the next 7 days, grouped by day), the **dashboard** (today plus a This week summary) and **Weekly review** (what was done, what was not, meeting count and hours, and focused time). **Join** opens Teams, Zoom, Meet or Webex. **Add as task** makes a prep or follow-up task. **Add to calendar** on any task creates a private appointment (no attendees, so no invitations), and it only ever removes appointments it added itself. If classic Outlook isn't signed in on this PC, the cards stay hidden.
 - **AI (OpenRouter):** a daily brief, a weekly recap and smart suggestions. Create a key at openrouter.ai. Then either set the Windows user environment variable `OPENROUTER_API_KEY` yourself, or paste the key in the setup wizard, which saves it **only** in that variable for your Windows account, never in the app's files. Free models (ids ending in `:free`) cost nothing. Paid models bill your OpenRouter account.
 
 ## Your data and privacy

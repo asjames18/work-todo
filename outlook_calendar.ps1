@@ -1,11 +1,11 @@
 # Work To-Do: Outlook calendar bridge (classic Outlook COM). Called hidden by todo_calendar.py with a 20 second timeout.
 #   status : is classic Outlook installed and signed in? (never starts Outlook)
-#   fetch  : READ-ONLY list of calendar items from today for WTD_DAYS days (1-7). Changes nothing.
+#   fetch  : READ-ONLY list of calendar items for a date range. Changes nothing. WTD_FROM / WTD_TO (yyyy-MM-dd, inclusive) win if both are set; otherwise today (or WTD_FROM) for WTD_DAYS days (1-14, default 1).
 #   create : makes ONE appointment in your own default calendar with NO attendees. It is only ever Save()d, never sent,
 #            so no invitation goes to anyone. It is tagged with a WorkToDoTaskId user property so the app knows it made it.
 #   delete : deletes ONE appointment, and only if this app created it (tag matches, no attendees, not a meeting,
 #            still in the default calendar). Meetings and anything else are never edited or deleted.
-# Inputs come from environment variables (never pasted into the script): WTD_ACTION, WTD_DAYS, WTD_START, WTD_MINUTES,
+# Inputs come from environment variables (never pasted into the script): WTD_ACTION, WTD_DAYS, WTD_FROM, WTD_TO, WTD_START, WTD_MINUTES,
 # WTD_REMINDER, WTD_SUBJECT, WTD_BODY, WTD_TASKID, WTD_ENTRYID. Output: one JSON line on stdout.
 $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
@@ -61,16 +61,30 @@ function Find-Mine($id, $tid) {
 
 try {
   if ($action -eq 'fetch') {
-    $days = 1; if ($env:WTD_DAYS -match '^[1-7]$') { $days = [int]$env:WTD_DAYS }
+    $today = (Get-Date).Date
+    $d0 = $today
+    $days = 1; if ($env:WTD_DAYS -match '^([1-9]|1[0-4])$') { $days = [int]$env:WTD_DAYS }
+    $fromOk = $env:WTD_FROM -match '^\d{4}-\d{2}-\d{2}$'
+    $toOk = $env:WTD_TO -match '^\d{4}-\d{2}-\d{2}$'
+    if ($fromOk -and $toOk) {
+      $d0 = [datetime]::ParseExact($env:WTD_FROM, 'yyyy-MM-dd', [Globalization.CultureInfo]::InvariantCulture)
+      $dTo = [datetime]::ParseExact($env:WTD_TO, 'yyyy-MM-dd', [Globalization.CultureInfo]::InvariantCulture)
+      if ($dTo -lt $d0) { $tmp = $d0; $d0 = $dTo; $dTo = $tmp }
+      $days = ($dTo - $d0).Days + 1
+      if ($days -lt 1) { $days = 1 }
+      if ($days -gt 14) { $dTo = $d0.AddDays(13); $days = 14 }
+    } elseif ($fromOk) {
+      $d0 = [datetime]::ParseExact($env:WTD_FROM, 'yyyy-MM-dd', [Globalization.CultureInfo]::InvariantCulture)
+    }
+    $d1 = $d0.AddDays($days)   # exclusive end for Restrict
     $cal = $ns.GetDefaultFolder(9)   # olFolderCalendar, read only
     $items = $cal.Items
     $items.IncludeRecurrences = $true
     $items.Sort('[Start]')
-    $d0 = (Get-Date).Date; $d1 = $d0.AddDays($days)
     $found = $items.Restrict("[Start] < '" + $d1.ToString('g') + "' AND [End] > '" + $d0.ToString('g') + "'")
     $out = @(); $n = 0
     $it = $found.GetFirst()
-    while ($null -ne $it -and $n -lt 150) {
+    while ($null -ne $it -and $n -lt 250) {
       $n++
       try {
         if ($it.Class -eq 26) {
@@ -99,7 +113,7 @@ try {
       } catch { }
       $it = $found.GetNext()
     }
-    Out-Json @{ state = 'ok'; items = $out; scanned = $n; days = $days }
+    Out-Json @{ state = 'ok'; items = $out; scanned = $n; days = $days; from = $d0.ToString('yyyy-MM-dd'); to = $d0.AddDays($days - 1).ToString('yyyy-MM-dd') }
   } elseif ($action -eq 'create') {
     $start = [datetime]::ParseExact([string]$env:WTD_START, 'yyyy-MM-ddTHH:mm', [Globalization.CultureInfo]::InvariantCulture)
     $mins = 0; if ($env:WTD_MINUTES -match '^\d{1,3}$') { $mins = [int]$env:WTD_MINUTES }

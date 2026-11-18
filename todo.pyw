@@ -8,8 +8,10 @@ added until you click Add, and no mail is ever sent, moved, deleted or marked re
 v8 (shareable): first-run setup wizard, "Get set up" checklist, light/dark themes + accents, global quick add (Ctrl+Alt+N,
 owned by reminder.pyw), recurring tasks, focus timer with time logs, weekly review, backup/restore, shortcuts tour and
 optional updates from GitHub Releases (wtd_update.py). Code and data locations come from wtd_paths.py.
-v8.1 Outlook calendar (todo_calendar.py + outlook_calendar.ps1): today's meetings on the dashboard with Join links, meeting ->
-task, and task -> a private appointment on your calendar (saved, never sent; no attendees)."""
+v8.1 Outlook calendar (todo_calendar.py + outlook_calendar.ps1): meetings with Join links, meeting ->
+task, and task -> a private appointment on your calendar (saved, never sent; no attendees).
+v8.2: today's meetings in the Today view, the week in Upcoming (grouped by day), a week summary on the dashboard,
+and Weekly review with what was done / not done, the week's meetings and time spent."""
 import json, os, re, sys, time, threading, subprocess, webbrowser, urllib.request, tempfile
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 
@@ -424,8 +426,10 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(200, json.dumps(email_inbox()).encode("utf-8"))
         if self.path == "/api/meetings":  # read-only: Live Transcriber meeting notes
             return self._send(200, json.dumps(meetings_list()).encode("utf-8"))
-        if self.path == "/api/calendar":  # Outlook calendar: cached; a stale cache starts a background read and returns at once
-            return self._send(200, json.dumps(calendar_state()).encode("utf-8"))
+        if self.path.split("?", 1)[0] == "/api/calendar":  # Outlook calendar: cached; a stale cache starts a background read and returns at once
+            q = urllib.parse.parse_qs(self.path.split("?", 1)[1] if "?" in self.path else "", keep_blank_values=False)
+            frm, to = (q.get("from") or [None])[0], (q.get("to") or [None])[0]
+            return self._send(200, json.dumps(calendar_state(frm, to)).encode("utf-8"))
         self._send(404)
 
     def _json_body(self):
@@ -585,7 +589,7 @@ class Handler(BaseHTTPRequestHandler):
         try:
             body = self._json_body()
             if route == "refresh":
-                out = calendar_refresh()
+                out = calendar_refresh(body.get("from"), body.get("to"))
             elif route == "join":
                 out = calendar_join(body.get("id"))
             elif route == "task":
@@ -878,21 +882,30 @@ def email_setup_outlook():
     return {"ok": True}
 
 
-# ---------------------------------------------------------------- v8.1: Outlook calendar (todo_calendar.py)
+# ---------------------------------------------------------------- v8.2: Outlook calendar (todo_calendar.py)
 def _cal_cfg(data=None):
     return todo_calendar.cal_settings(data if data is not None else load_data())
 
 
-def calendar_state():
+def _cal_range(start=None, end=None):
+    """Inclusive dates for a calendar read. A specific start/end wins; otherwise this Monday through today+7."""
+    if start or end:
+        return todo_calendar.parse_fetch_range(_cal_cfg().get("days"), start, end)
+    return todo_calendar.primary_range()
+
+
+def calendar_state(start=None, end=None):
     if todo_calendar is None or _cal is None:
         return {"enabled": False, "state": "not_installed", "available": False, "known": True, "items": [], "running": False}
-    return _cal.get(_cal_cfg())
+    s, e = _cal_range(start, end)
+    return _cal.get(_cal_cfg(), start=s, end=e)
 
 
-def calendar_refresh():
+def calendar_refresh(start=None, end=None):
     cfg = _cal_cfg()
-    started = _cal.refresh(cfg, force=True)
-    return dict(_cal.snapshot(cfg), started=started)
+    s, e = _cal_range(start, end)
+    started = _cal.refresh(cfg, force=True, start=s, end=e)
+    return dict(_cal.snapshot(cfg, start=s, end=e), started=started)
 
 
 def calendar_join(mid):
@@ -1164,7 +1177,7 @@ SYSTEM_REVIEW = ("You are a supportive, practical work coach. From the JSON snap
                  "Use only facts from the snapshot. No markdown.")
 
 
-def review_context(data, start=None, end=None):
+def review_context(data, start=None, end=None, meetings=None):
     import datetime as _dt
     today = _dt.date.today()
     try:
@@ -1193,19 +1206,34 @@ def review_context(data, start=None, end=None):
         by_proj[k] = by_proj.get(k, 0) + 1
     def row(t):
         return {"title": _first_line(t.get("title", "")), "project": pname.get(t.get("project_id"), ""), "priority": t.get("priority", "normal"), "due": t.get("due", "")}
+    meets = []
+    if todo_calendar is not None and meetings:
+        meets = todo_calendar.meetings_between(meetings, s0, e0)
+        mstats = todo_calendar.week_stats(meets, s0, e0)
+    else:
+        mstats = {"count": 0, "timed": 0, "all_day": 0, "minutes": 0, "hours": 0.0, "hours_label": "0m"}
+    mrows = [{"subject": m.get("subject", ""), "start": m.get("start", ""), "end": m.get("end", ""),
+              "all_day": bool(m.get("all_day")), "provider_name": m.get("provider_name") or ""} for m in meets[:40]]
     return {"week": [S, E], "today": today.isoformat(), "done_count": len(done), "done": [row(t) for t in done][:40],
             "done_by_project": by_proj, "slipped": [row(t) for t in slipped][:25], "next_week": [row(t) for t in nxt][:25],
-            "focus_minutes_by_project": mins, "focus_total": sum(mins.values()), "open_count": sum(1 for t in tasks if not t.get("done"))}
+            "focus_minutes_by_project": mins, "focus_total": sum(mins.values()), "open_count": sum(1 for t in tasks if not t.get("done")),
+            "meetings": mrows, "meeting_count": mstats["count"], "meeting_minutes": mstats["minutes"],
+            "meeting_hours": mstats["hours"], "meeting_hours_label": mstats["hours_label"], "meeting_all_day": mstats["all_day"]}
 
 
 def local_review(ctx):
     n, sl, nx, ft = ctx["done_count"], len(ctx["slipped"]), len(ctx["next_week"]), ctx["focus_total"]
     top = sorted(ctx["done_by_project"].items(), key=lambda kv: -kv[1])
-    head = (f"You finished {n} task{'s' if n != 1 else ''} this week" + (f", mostly in {top[0][0]}" if top else "") + "."
-            if n else "No tasks were marked done this week yet.")
+    mc = ctx.get("meeting_count") or 0
+    head = (f"You finished {n} task{'s' if n != 1 else ''} this week" + (f", mostly in {top[0][0]}" if top else "") +
+            (f", and had {mc} meeting{'s' if mc != 1 else ''}." if mc else ".")
+            if n else ("No tasks were marked done this week yet" + (f", with {mc} meeting{'s' if mc != 1 else ''} on the calendar." if mc else ".")))
     wins = [f"{k}: {v} done" for k, v in top[:3]]
     if ft:
         wins.append((f"{ft // 60}h {ft % 60}m" if ft >= 60 else f"{ft}m") + " of focused time logged")
+    mc, mm = ctx.get("meeting_count") or 0, ctx.get("meeting_minutes") or 0
+    if mc:
+        wins.append(f"{mc} meeting{'s' if mc != 1 else ''} this week" + (f" ({ctx.get('meeting_hours_label') or ''})" if mm else ""))
     slipped = [f"{sl} task{'s' if sl != 1 else ''} slipped past the due date" + (f", e.g. \u201c{ctx['slipped'][0]['title']}\u201d" if sl else "")] if sl else []
     nxt = []
     if nx:
@@ -1220,10 +1248,27 @@ def local_review(ctx):
     return {"headline": head, "wins": wins or ["A quiet week. Small steps count."], "slipped": slipped, "next": nxt}
 
 
+def _review_meetings(start, end):
+    """Meetings already in the calendar cache for this week (starts a background read if needed; never blocks)."""
+    if todo_calendar is None or _cal is None:
+        return []
+    cfg = _cal_cfg()
+    if not cfg.get("enabled"):
+        return []
+    try:
+        s, e = todo_calendar.parse_fetch_range(cfg.get("days"), start, end)
+        snap = _cal.get(cfg, auto=True, start=s, end=e)
+        return snap.get("items") or [] if snap.get("available") else []
+    except Exception:
+        return []
+
+
 def make_review(data, start=None, end=None, use_ai=False):
     import datetime as _dt
-    ctx = review_context(data, start, end)
-    out = dict(local_review(ctx), source="local", note="", generated=_dt.datetime.now().isoformat(timespec="seconds"), week=ctx["week"])
+    ctx = review_context(data, start, end, meetings=_review_meetings(start, end))
+    out = dict(local_review(ctx), source="local", note="", generated=_dt.datetime.now().isoformat(timespec="seconds"), week=ctx["week"],
+               meeting_count=ctx.get("meeting_count", 0), meeting_minutes=ctx.get("meeting_minutes", 0),
+               meeting_hours_label=ctx.get("meeting_hours_label", "0m"))
     if not use_ai:
         return out
     cfg = todo_ai.ai_settings(data) if todo_ai else {"enabled": False}
@@ -1652,7 +1697,7 @@ mark{background:#ffd43b40;color:inherit;border-radius:3px;padding:0 1px}
 .dmail:hover .ma{opacity:1}
 .dnote{padding:8px;border-radius:10px;cursor:pointer;border-left:3px solid var(--nc,var(--accent));margin:2px 0 6px;background:color-mix(in srgb,var(--ink) 2%,transparent)}
 .dnote:hover{background:color-mix(in srgb,var(--ink) 4%,transparent)}
-/* v8.1: Outlook calendar */
+/* v8.2: Outlook calendar */
 .dcal{display:flex;align-items:center;gap:12px;padding:9px 8px;border-radius:10px;position:relative;cursor:default}
 .dcal:hover{background:color-mix(in srgb,var(--ink) 3%,transparent)}
 .dcal.sel{background:color-mix(in srgb,var(--accent) 11%,transparent);box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--accent) 40%,transparent)}
@@ -1669,6 +1714,13 @@ mark{background:#ffd43b40;color:inherit;border-radius:3px;padding:0 1px}
 .dcal .cacts .addt{opacity:.0;transition:opacity .15s} .dcal:hover .cacts .addt,.dcal.sel .cacts .addt,.dcal .cacts .addt:focus-visible{opacity:1}
 .dcal.past{opacity:.5} .dcal.past:hover,.dcal.past.sel{opacity:.85}
 .dcal.now .cbar{background:var(--ok);box-shadow:0 0 10px color-mix(in srgb,var(--ok) 60%,transparent)}
+#list .dcal{margin:0 0 8px;padding:10px 10px;background:var(--panel);border:1px solid var(--line)}
+#list .dcal .cacts .addt{opacity:1}
+#list .group.meet{color:var(--accent2)}
+.dcard.weeksum .wkline{display:flex;flex-wrap:wrap;gap:8px;margin:2px 0 10px}
+.dcard.weeksum .wkchip{font-size:12.5px;padding:4px 10px;border-radius:999px;background:color-mix(in srgb,var(--ink) 6%,transparent);color:var(--text2)}
+.dcard.weeksum .wkchip b{color:var(--text);font-weight:650}
+
 .cbadge{font-size:10.5px;font-weight:700;letter-spacing:.4px;text-transform:uppercase;padding:2px 8px;border-radius:20px;background:#ffa94d22;color:var(--high)}
 .cbadge.now{background:#3ddc9722;color:var(--ok);animation:cpulse 2s ease-in-out infinite}
 .cbadge.done{background:color-mix(in srgb,var(--ink) 5%,transparent);color:var(--muted)}
@@ -1749,7 +1801,7 @@ html[data-theme="light"] ::-webkit-scrollbar-thumb{background:#cdd2dd}
 .fpill .ring{width:38px;height:38px;flex:none} .fpill .ring circle{fill:none;stroke-width:4}
 .fpill .ft{min-width:0} .fpill .ft b{display:block;font-size:20px;font-variant-numeric:tabular-nums;letter-spacing:.5px} .fpill .ft small{display:block;color:var(--muted);font-size:12px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:300px}
 .fpill.brk b{color:var(--ok)} .fpill.paused b{opacity:.55}
-.rv.dash .stats{grid-template-columns:repeat(4,1fr)}
+.rv.dash .stats{grid-template-columns:repeat(6,1fr)} @media (max-width:1100px){.rv.dash .stats{grid-template-columns:repeat(3,1fr)}}
 .rv .rgrid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px}
 .rv .wk{display:flex;align-items:center;gap:8px}
 .rv .hbar{display:flex;align-items:center;gap:10px;padding:6px 8px;font-size:13px} .rv .hbar .nm{width:150px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;display:flex;gap:8px;align-items:center}
@@ -1866,8 +1918,8 @@ const ICON={
   search:'<svg viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2.4" stroke-linecap="round"><circle cx="11" cy="11" r="6.5"/><path d="M20 20l-4-4"/></svg>',
   pen:'<svg viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9z"/><path d="M14 3v6h6M8 13h8M8 17h5"/></svg>'
 };
-const SMART={today:{name:"Today",icon:ICON.sun,color:"var(--high)",desc:"Due today, plus anything overdue"},
-  upcoming:{name:"Upcoming",icon:ICON.up,color:"var(--accent2)",desc:"Everything with a future due date"},
+const SMART={today:{name:"Today",icon:ICON.sun,color:"var(--high)",desc:"Today's Outlook meetings and tasks, plus anything overdue"},
+  upcoming:{name:"Upcoming",icon:ICON.up,color:"var(--accent2)",desc:"This week: meetings and tasks for the next 7 days, grouped by day"},
   overdue:{name:"Overdue",icon:ICON.alarm,color:"var(--urgent)",desc:"Past its due date or time"}};
 const isSmart=c=>Object.prototype.hasOwnProperty.call(SMART,c);
 const pad2=n=>String(n).padStart(2,"0");
@@ -1909,7 +1961,7 @@ function renderSidebar(){
   a.querySelector(".dot").style.background="linear-gradient(135deg,var(--accent),var(--accent2))";
   a.onclick=()=>go("all"); all.append(a);
   const sm=$("#smartItems"); sm.innerHTML="";
-  const od=data.tasks.filter(isOverdue).length, td=data.tasks.filter(t=>!t.done&&t.due&&t.due<=todayStr()).length, up=data.tasks.filter(t=>!t.done&&t.due&&t.due>todayStr()).length;
+  const od=data.tasks.filter(isOverdue).length, td=data.tasks.filter(t=>!t.done&&t.due&&t.due<=todayStr()).length+(calMaybe()?calDay(todayStr()).length:0), up=data.tasks.filter(t=>!t.done&&t.due&&t.due>todayStr()&&t.due<=addDays(7)).length+(calMaybe()?calFromTo(addDays(1),addDays(7)).length:0);
   for(const [k,n,cls] of [["today",td,od?"amber":""],["upcoming",up,""],["overdue",od,od?"red":""]]){
     const s=el("div","pitem"+(view==="tasks"&&current===k?" on":"")); const ic=el("span","sicon",SMART[k].icon); ic.style.color=SMART[k].color;
     s.append(ic,el("span","pname",SMART[k].name),el("span","count"+(cls&&n?" "+cls:""),String(n))); s.onclick=()=>go(k); sm.append(s);}
@@ -1962,7 +2014,8 @@ function go(k){if(k==="notes"||k==="ai"||k==="email"||k==="dash"||k==="review"){
   if(k==="ai"&&aiOn()&&aiCfg().provider==="rules"&&ai.recs)loadRecs(true);
   if(k==="email"){if(emCfg().auto&&Date.now()-em.lastAuto>600000)refreshEmail(false); else loadInbox();}
   if(k==="dash")dashOpen();
-  if(k==="review")loadRecap(false);}
+  if(k==="today"||k==="upcoming"){if(calCfg().enabled!==false)loadCal(false);}
+  if(k==="review"){loadRecap(false); if(calCfg().enabled!==false){loadCal(false); loadReviewCal();}}}
 
 function renderHeader(){
   const h=$("#h1"); h.innerHTML="";
@@ -2055,17 +2108,47 @@ function renderList(){
   const byDate=current==="today"||current==="upcoming";
   ts.sort(byDate?(a,b)=>(a.done-b.done)||(dk(a)<dk(b)?-1:dk(a)>dk(b)?1:0)||(RANK[a.priority]-RANK[b.priority])||(a.created<b.created?-1:1)
     :(a,b)=>(a.done-b.done)||(RANK[a.priority]-RANK[b.priority])||(dk(a)<dk(b)?-1:dk(a)>dk(b)?1:0)||(a.created<b.created?-1:1));
+  const td=todayStr();
+  const meetsToday=current==="today"?visibleMeetings(calDay(td)):[];
+  const weekEnd=addDays(7), meetsWeek=current==="upcoming"?visibleMeetings(calFromTo(addDays(1),weekEnd)):[];
   if(!data.projects.length){list.append(emptyState("folder","Start with a project","Add one on the left, like a client, a course, or an assignment you've been given.",[["New project",()=>$("#newpName").focus(),"Shift+P"]]));return;}
-  if(!ts.length){
+  if(!ts.length&&!meetsToday.length&&!meetsWeek.length){
     if(q||filter!=="all"){list.append(emptyState("search","Nothing matches","Try a different word or priority.",[["Clear search & filter",()=>{query="";filter="all";render();},"Esc"]],"#4fc3ff","#7c6cff"));return;}
     const E={today:["done","Nothing due today","Enjoy it, or pull something forward from Upcoming."],overdue:["done","Nothing overdue","You're on top of everything."],
-      upcoming:["up","Nothing scheduled yet","Give a task a due date and it shows up here, with a reminder."]}[current]||["done","All clear","Add a task above whenever something new comes in."];
+      upcoming:["up","Nothing scheduled this week","Give a task a due date, or meetings from Outlook will show up here."]}[current]||["done","All clear","Add a task above whenever something new comes in."];
     list.append(emptyState(E[0],E[1],E[2],[["Add a task",()=>$("#tTitle").focus(),"Ctrl+N"]],"#3ddc97","#4fc3ff"));return;}
-  let last=null; const td=todayStr();
+  const appendMeet=m=>list.append(calRow(m));
+  const timeKey=x=>x._meet?(x.all_day?"00:00":(x.start||"").slice(11,16)):(x.due_time||"99:99");
+  if(current==="today"){
+    const overdue=ts.filter(t=>!t.done&&isOverdue(t));
+    const due=ts.filter(t=>!t.done&&!isOverdue(t));
+    const done=ts.filter(t=>t.done);
+    if(overdue.length){list.append(el("div","group","Overdue")); for(const t of overdue)list.append(taskCard(t));}
+    const mix=due.map(t=>Object.assign({_meet:false},t)).concat(meetsToday.map(m=>Object.assign({_meet:true},m)));
+    mix.sort((a,b)=>(timeKey(a)<timeKey(b)?-1:timeKey(a)>timeKey(b)?1:0)||((a.subject||a.title||"").localeCompare(b.subject||b.title||"")));
+    if(mix.length){list.append(el("div","group","Today")); for(const x of mix){if(x._meet)appendMeet(x); else list.append(taskCard(x));}}
+    if(done.length){list.append(el("div","group","Completed")); for(const t of done)list.append(taskCard(t));}
+    return;
+  }
+  if(current==="upcoming"){
+    const later=[], by={};
+    for(const t of ts.filter(t=>!t.done)){if(t.due&&t.due<=weekEnd){ (by[t.due]||(by[t.due]=[])).push(t);} else later.push(t);}
+    for(const m of meetsWeek){const d=m.start.slice(0,10); (by[d]||(by[d]=[])).push(Object.assign({_meet:true},m));}
+    const days=Object.keys(by).sort();
+    if(!days.length&&!later.length&&!ts.filter(t=>t.done).length){list.append(emptyState("up","Nothing scheduled this week","Give a task a due date, or meetings from Outlook will show up here.",[["Add a task",()=>$("#tTitle").focus(),"Ctrl+N"]],"#3ddc97","#4fc3ff"));return;}
+    for(const d of days){
+      const label=d===addDays(1)?"Tomorrow":new Date(d+"T00:00").toLocaleDateString(undefined,{weekday:"long",month:"short",day:"numeric"});
+      list.append(el("div","group",label));
+      const rows=by[d].slice().sort((a,b)=>(timeKey(a)<timeKey(b)?-1:timeKey(a)>timeKey(b)?1:0)||((a.subject||a.title||"").localeCompare(b.subject||b.title||"")));
+      for(const x of rows){if(x._meet)appendMeet(x); else list.append(taskCard(x));}
+    }
+    if(later.length){list.append(el("div","group","Later")); for(const t of later)list.append(taskCard(t));}
+    const done=ts.filter(t=>t.done);
+    if(done.length){list.append(el("div","group","Completed")); for(const t of done)list.append(taskCard(t));}
+    return;
+  }
+  let last=null;
   const groupOf=t=>{if(t.done)return "Completed";
-    if(current==="today")return isOverdue(t)?"Overdue":"Due today";
-    if(current==="upcoming"){const diff=Math.round((new Date(t.due+"T00:00")-new Date(td+"T00:00"))/864e5);
-      return diff===1?"Tomorrow":diff<7?new Date(t.due+"T00:00").toLocaleDateString(undefined,{weekday:"long",month:"short",day:"numeric"}):fmtDue(t.due);}
     return t.priority[0].toUpperCase()+t.priority.slice(1);};
   for(const t of ts){const g=groupOf(t);
     if(g!==last){list.append(el("div","group",g)); last=g;} list.append(taskCard(t));}
@@ -2233,10 +2316,10 @@ function closeModal(){modalKeys=null; $("#modalBack").hidden=true; $("#modal").i
 $("#modalBack").addEventListener("mousedown",e=>{if(e.target.id==="modalBack")closeModal();});
 const SHORTCUTS=[
   ["Anywhere",[["Ctrl+N or N","New task"],["Ctrl+Shift+N or Shift+N","New note"],["Ctrl+F or /","Search"],["?","Show these shortcuts"],["Ctrl+,","Reminders & settings"],["Ctrl+Z","Undo delete, complete or an AI change"],["Ctrl+Shift+A","Ask AI to add a task"],["Esc","Close, cancel or clear"]]],
-  ["Dashboard",[["G then D or Ctrl+D","Dashboard: today at a glance (opens first)"],["B","Brief me with AI (on the dashboard)"],["R","Refresh inbox, meetings and brief"],["M or G then M","Today's meetings: refresh and jump to them"],["Enter (on a meeting)","Join the online meeting"],["A (on a meeting)","Add a prep or follow-up task"],["J or K","Select a task on the dashboard"],["X","Mark the selected task done"],["Enter","Open the selected task in its project"]]],
-  ["New in v8",[["Ctrl+Alt+N","Quick add a task from anywhere in Windows"],["F","Focus timer on the selected task"],["Shift+F","Pause / resume the focus timer"],["Ctrl+Shift+F","Stop the timer and log the time"],["Y","Repeat the selected task"],["G then W","Weekly review ([ and ] change week, A = AI recap)"],["Ctrl+Shift+E","Back up everything to a file"],["Ctrl+Shift+O","Restore from a backup"],["Ctrl+Shift+L","Light / dark theme"],["Ctrl+Shift+K","Next accent colour"],["C","Hide / show the Get set up checklist (dashboard)"],["Ctrl+Shift+U","Install an available update"],["T","Take the tour (in this list)"]]],
+  ["Dashboard",[["G then D or Ctrl+D","Dashboard: overall view of today and this week (opens first)"],["B","Brief me with AI (on the dashboard)"],["R","Refresh inbox, meetings and brief"],["M or G then M","Refresh meetings and jump to them (Today, Upcoming, Dashboard or Weekly review)"],["Enter (on a meeting)","Join the online meeting"],["A (on a meeting)","Add a prep or follow-up task"],["J or K","Select a task or meeting"],["X","Mark the selected task done"],["Enter","Open the selected task in its project"]]],
+  ["New in v8",[["Ctrl+Alt+N","Quick add a task from anywhere in Windows"],["F","Focus timer on the selected task"],["Shift+F","Pause / resume the focus timer"],["Ctrl+Shift+F","Stop the timer and log the time"],["Y","Repeat the selected task"],["G then W","Weekly review ([ and ] change week, A = AI recap; meetings and time spent are included)"],["Ctrl+Shift+E","Back up everything to a file"],["Ctrl+Shift+O","Restore from a backup"],["Ctrl+Shift+L","Light / dark theme"],["Ctrl+Shift+K","Next accent colour"],["C","Hide / show the Get set up checklist (dashboard)"],["Ctrl+Shift+U","Install an available update"],["T","Take the tour (in this list)"]]],
   ["Go to",[["G then A","All projects"],["G then T","Today"],["G then U","Upcoming"],["G then O","Overdue"],["G then N","Notes"],["G then I","AI suggestions"],["G then E","Email inbox"],["Ctrl+1 … Ctrl+9","Project 1 to 9 (sidebar order)"],["Shift+P","New project"]]],
-  ["Selected task",[["J or ↓","Next task"],["K or ↑","Previous task"],["X","Mark done / not done"],["E or Enter","Edit the text"],["P","Change priority"],["D","Pick a due date"],["T","Due today"],["C","Add to / remove from your Outlook calendar"],["Delete","Delete (you can undo)"],["H","Show or hide completed"]]],
+  ["Selected task",[["J or ↓","Next task or meeting"],["K or ↑","Previous task or meeting"],["X","Mark done / not done"],["E or Enter","Edit the text"],["P","Change priority"],["D","Pick a due date"],["T","Due today"],["C","Add to / remove from your Outlook calendar"],["Delete","Delete (you can undo)"],["H","Show or hide completed"]]],
   ["Typing & Windows",[["Enter","Add the task"],["Shift+Enter","New line in a task"],["Ctrl+Enter","Save a note, or Add in the AI confirm card"],["Ctrl+Shift+Space","Start or stop voice in Ask AI"],["Win+H","Windows voice typing in any box"],["Ctrl+Alt+T","Open Work To-Do from anywhere in Windows"]]],
   ["Email",[["R","Refresh the inbox"],["J or K","Next / previous email"],["A or Enter","Add as task (opens the confirm card)"],["X or Delete","Dismiss (you can undo)"],["O","Open in classic Outlook"],["Ctrl+V","Paste an email to make a task"],["Ctrl+Enter","Make a task from the paste box"]]]];
 function openShortcuts(){const m=openModal('<div class="mh"><div class="logo"><svg viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round"><rect x="2.5" y="6" width="19" height="12" rx="2.5"/><path d="M6.5 10h.01M10 10h.01M13.5 10h.01M17 10h.01M7.5 14h9"/></svg></div><h2>Keyboard shortcuts</h2></div><div class="kgrid" id="kgrid"></div><div class="mfoot">Press <kbd>?</kbd> any time to see this list · <kbd>Esc</kbd> closes it<span style="margin-left:auto"><button type="button" class="btn sm" id="kTour">Take the tour</button> <kbd>T</kbd></span></div>');
@@ -2714,7 +2797,7 @@ function briefCard(){const hero=el("div","hero"); const b=el("div","brief"); con
   hero.append(b,acts); return hero;}
 function renderDash(){
   const h=$("#h1"); h.innerHTML=""; const nm=myName(); h.textContent=greet()+(nm?", "+nm:"");
-  const sub=$("#sub"); sub.textContent=new Date().toLocaleDateString(undefined,{weekday:"long",month:"long",day:"numeric",year:"numeric"})+" \u00b7 "+new Date().toLocaleTimeString(undefined,{hour:"numeric",minute:"2-digit"})+" \u00b7 everything for today at a glance";
+  const sub=$("#sub"); sub.textContent=new Date().toLocaleDateString(undefined,{weekday:"long",month:"long",day:"numeric",year:"numeric"})+" \u00b7 "+new Date().toLocaleTimeString(undefined,{hour:"numeric",minute:"2-digit"})+" \u00b7 an overall view of today and this week";
   const w=$("#dashView"), st=w.scrollTop; w.innerHTML="";
   const td=todayStr(), open=data.tasks.filter(t=>!t.done), od=open.filter(isOverdue), dt=open.filter(t=>isDueToday(t)&&!isOverdue(t));
   const doneT=data.tasks.filter(t=>t.done&&(t.completed||"").slice(0,10)===td), newMail=emItems().filter(x=>x.state==="new");
@@ -2729,6 +2812,7 @@ function renderDash(){
   const g=el("div","dgrid"); w.append(g);
   // 0) today's meetings (Outlook calendar; hidden when Outlook isn't available)
   const cc=calCard(); if(cc)g.append(cc);
+  const ws=weekSummaryCard(); if(ws)g.append(ws);
   // 1) needs attention
   const rank=t=>RANK[t.priority]??2;
   const att=dCard("alarm","var(--urgent)","Needs attention",od.length+dt.length,["Today",()=>go("today"),"G then T"]);
@@ -2837,26 +2921,42 @@ function dashKey(e,k){
   if(k==="x"||k===" "){e.preventDefault(); dToggle(t,row); return;}
   if(k==="Enter"||k==="o"){e.preventDefault(); openTask(t); return;}}
 
-/* ---------- v8.1: Outlook calendar (today's meetings, meeting -> task, task -> your calendar) ---------- */
+/* ---------- v8.2: Outlook calendar (Today, Upcoming week, dashboard, weekly review) ---------- */
 ICON.calp='<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3.5" y="5" width="17" height="15.5" rx="2.5"/><path d="M8 3v4M16 3v4M3.5 10h17M12 13v5M9.5 15.5h5"/></svg>';
 ICON.calx='<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3.5" y="5" width="17" height="15.5" rx="2.5"/><path d="M8 3v4M16 3v4M3.5 10h17M10 13.5l4 4M14 13.5l-4 4"/></svg>';
 ICON.calw='<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3.5" y="5" width="17" height="15.5" rx="2.5"/><path d="M8 3v4M16 3v4M3.5 10h17"/><path d="M8 14h.01M12 14h.01M16 14h.01M8 17.5h.01M12 17.5h.01"/></svg>';
 ICON.video='<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2.5" y="6" width="13" height="12" rx="2.5"/><path d="M15.5 10.5l6-3.5v10l-6-3.5z"/></svg>';
 ICON.pin='<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 21s-6.5-5.6-6.5-11a6.5 6.5 0 0 1 13 0c0 5.4-6.5 11-6.5 11z"/><circle cx="12" cy="10" r="2.3"/></svg>';
-let cal={st:null,at:0,polls:0,pollT:null,sel:null,busy:false};
+let cal={st:null,at:0,polls:0,pollT:null,sel:null,busy:false,weeks:{}};
 const DEF_CAL={enabled:true,days:1};
 const calCfg=()=>Object.assign({},DEF_CAL,(data.settings&&data.settings.calendar)||{});
 const calOn=()=>!!(cal.st&&cal.st.enabled&&cal.st.available&&cal.st.known);
 const calMaybe=()=>calCfg().enabled!==false&&(calOn()||(!(cal.st&&cal.st.known)&&localStorage.getItem("wtdCalAvail")==="1"));
-async function loadCal(force){
-  if(!force&&cal.st&&Date.now()-cal.at<60000&&!cal.st.running)return;
-  cal.at=Date.now();
-  try{cal.st=force?await (await fetch("/api/calendar/refresh",{method:"POST",headers:{"X-WorkTodo":"1","Content-Type":"application/json"},body:"{}"})).json():await (await fetch("/api/calendar",{cache:"no-store"})).json();}
-  catch(e){cal.st=cal.st||{enabled:false,available:false,known:false,items:[]};}
-  if(cal.st&&cal.st.known)localStorage.setItem("wtdCalAvail",cal.st.available&&cal.st.enabled?"1":"0");
-  clearTimeout(cal.pollT);
-  if(cal.st&&cal.st.running&&cal.polls<20){cal.polls++; cal.pollT=setTimeout(()=>loadCal(false),1500);} else cal.polls=0;
-  if($("#modalBack").hidden){if(view==="dash")renderDash(); else if(view==="tasks")renderList();}}
+async function loadCal(force,frm,to){
+  const ranged=!!(frm&&to), key=ranged?frm+"|"+to:"";
+  if(!force&&!ranged&&cal.st&&Date.now()-cal.at<60000&&!cal.st.running)return;
+  if(!force&&ranged&&cal.weeks[key]&&Date.now()-(cal.weeks[key].at||0)<60000&&!cal.weeks[key].running)return;
+  if(!ranged)cal.at=Date.now();
+  const q=ranged?("?from="+encodeURIComponent(frm)+"&to="+encodeURIComponent(to)):"";
+  const body=ranged?JSON.stringify({from:frm,to:to}):"{}";
+  try{
+    const rec=force?await fetch("/api/calendar/refresh",{method:"POST",headers:{"X-WorkTodo":"1","Content-Type":"application/json"},body}):await fetch("/api/calendar"+q,{cache:"no-store"});
+    const st=await rec.json();
+    if(ranged){cal.weeks[key]=Object.assign({at:Date.now()},st); if(st.running&&cal.polls<20){cal.polls++; cal.pollT=setTimeout(()=>loadCal(false,frm,to),1500);} }
+    else{cal.st=st; if(cal.st&&cal.st.known)localStorage.setItem("wtdCalAvail",cal.st.available&&cal.st.enabled?"1":"0");
+      clearTimeout(cal.pollT);
+      if(cal.st&&cal.st.running&&cal.polls<20){cal.polls++; cal.pollT=setTimeout(()=>loadCal(false),1500);} else if(!st.running)cal.polls=0;}
+  }catch(e){if(!ranged)cal.st=cal.st||{enabled:false,available:false,known:false,items:[]};}
+  if($("#modalBack").hidden)render();}
+function calItems(){return (calMaybe()&&cal.st&&cal.st.available)?(cal.st.items||[]):[];}
+function calDay(day){const d0=+new Date(day+"T00:00"), d1=d0+864e5; return calItems().filter(m=>+calD(m.start)<d1&&+calD(m.end||m.start)>d0);}
+function calFromTo(a,b){const lo=+new Date(a+"T00:00"), hi=+new Date(b+"T00:00")+864e5; return calItems().filter(m=>+calD(m.start)<hi&&+calD(m.end||m.start)>lo);}
+function meetingMinutes(items){return (items||[]).reduce((n,m)=>{if(m.all_day)return n; const a=+calD(m.start), b=+calD(m.end); return n+(b>a?Math.round((b-a)/60000):0);},0);}
+function visibleMeetings(items){if(filter!=="all")return []; const q=query.trim().toLowerCase(); if(!q)return items||[];
+  return (items||[]).filter(m=>((m.subject||"")+" "+(m.location||"")+" "+(m.organizer||"")).toLowerCase().includes(q));}
+function loadReviewCal(){const [S,E]=weekRange(rv.offset); const cov=cal.st&&cal.st.from&&cal.st.to&&cal.st.from<=S&&cal.st.to>=E&&cal.st.known&&!cal.st.running; if(cov)return; loadCal(false,S,E);}
+function reviewMeetings(){const [S,E]=weekRange(rv.offset); const key=S+"|"+E; const src=(cal.weeks[key]&&cal.weeks[key].available&&cal.weeks[key].items)||calItems();
+  const lo=+new Date(S+"T00:00"), hi=+new Date(E+"T00:00")+864e5; return (src||[]).filter(m=>+calD(m.start)<hi&&+calD(m.end||m.start)>lo);}
 function calPost(path,body){return fetch("/api/calendar/"+path,{method:"POST",headers:{"X-WorkTodo":"1","Content-Type":"application/json"},body:JSON.stringify(body||{})})
   .then(async r=>{let j={}; try{j=await r.json();}catch(e){} if(!r.ok)throw new Error(j.error||("HTTP "+r.status)); if(r.headers.get("X-Rev"))lastRev=r.headers.get("X-Rev"); return j;});}
 const calD=s=>new Date(s);
@@ -2887,12 +2987,29 @@ function calRow(m){const w=calWhen(m); const r=el("div","dcal"+(w.cls?" "+w.cls:
   if(m.join_url&&!(w.cls==="past")){const j=el("button","btn sm",ICON.video.replace('stroke="currentColor"','stroke="#fff"')+"<span>Join</span>"); j.type="button"; j.title="Join the "+(m.provider_name||"online")+" meeting (Enter)"; j.onclick=e=>{e.stopPropagation(); calJoin(m);}; acts.append(j);}
   else if(m.join_url){const j=el("button","btn ghost sm","Rejoin"); j.type="button"; j.title="Open the meeting link (Enter)"; j.onclick=e=>{e.stopPropagation(); calJoin(m);}; acts.append(j);}
   r.append(tm,el("div","cbar"),body,acts);
-  r.onclick=()=>{cal.sel=m.id; dash.sel=null; document.querySelectorAll("#dashView .drow.sel,#dashView .dcal.sel").forEach(x=>x.classList.remove("sel")); r.classList.add("sel");};
+  r.onclick=()=>{cal.sel=m.id; dash.sel=null; selTask=null; document.querySelectorAll(".drow.sel,.dcal.sel,.task.sel").forEach(x=>x.classList.remove("sel")); r.classList.add("sel");};
   r.ondblclick=e=>{if(!e.target.closest("button")&&m.join_url)calJoin(m);};
   return r;}
+function weekSummaryCard(){if(!calMaybe())return null; const [S,E]=weekRange(0); const items=calFromTo(S,E);
+  const mins=meetingMinutes(items), left=items.filter(m=>m.all_day||Date.now()<+calD(m.end));
+  const doneT=data.tasks.filter(t=>t.done&&(t.completed||"").slice(0,10)>=S&&(t.completed||"").slice(0,10)<=E);
+  const openW=data.tasks.filter(t=>!t.done&&t.due&&t.due>=S&&t.due<=E);
+  const c=dCard("calw","var(--accent)","This week",items.length||null,["Weekly review",()=>go("review"),"G then W"],"weeksum");
+  const line=el("div","wkline");
+  for(const [l,v] of [["Meetings",String(items.length)],["In meetings",fmtMin(mins)],["Tasks done",String(doneT.length)],["Still due",String(openW.length)]]){
+    const ch=el("span","wkchip"); const b=el("b"); b.textContent=v; ch.append(b,document.createTextNode(" "+l)); line.append(ch);}
+  c.append(line);
+  if(!cal.st||!cal.st.known){c.append(el("div","shimmer")); return c;}
+  if(!left.length)c.append(dEmpty(items.length?"The rest of the week is clear.":"No Outlook meetings this week."));
+  else{c.append(el("div","dsub","Coming up")); for(const m of left.slice(0,5))c.append(calRow(m));
+    if(left.length>5){const x=el("div","dsub"); x.textContent="+ "+(left.length-5)+" more in Upcoming"; c.append(x);}}
+  const f=el("div","dfoot"); const info=el("span"); info.textContent="Monday \u2013 Sunday \u00b7 from Outlook"; f.append(info);
+  const ub=el("button","mlink","Upcoming \u2192"); ub.type="button"; ub.style.marginLeft="auto"; ub.onclick=()=>go("upcoming"); f.append(ub); c.append(f);
+  return c;}
 function calCard(){if(!calMaybe())return null; const st=cal.st||{}, items=st.items||[], td=todayStr();
   const d0=+new Date(td+"T00:00"), todays=items.filter(m=>m.start.slice(0,10)<=td&&+calD(m.end)>d0);
-  const later=items.filter(m=>m.start.slice(0,10)>td);
+  const laterLimit=addDays(Math.max(1,+(calCfg().days||1))-1);
+  const later=items.filter(m=>{const d=m.start.slice(0,10); return d>td&&d<=laterLimit;});
   const live=todays.filter(m=>!m.all_day&&Date.now()<+calD(m.end)).length;
   const c=dCard("calw","var(--accent2)","Today's meetings",todays.length||null,null,"calcard wide"); c.id="calCard";
   const rf=el("button","mlink",ICON.refresh+"<span>"+(st.running?"Checking\u2026":"Refresh")+"</span>"); rf.type="button"; rf.title="Refresh meetings (M)"; rf.onclick=()=>calRefresh(); c.querySelector(".dh").append(rf); rf.style.marginLeft="auto";
@@ -2909,9 +3026,14 @@ function calCard(){if(!calMaybe())return null; const st=cal.st||{}, items=st.ite
   return c;}
 function calRefresh(){loadCal(true); toast("Checking your calendar\u2026");}
 async function calJoin(m){toast("Opening "+(m.provider_name||"the meeting")+"\u2026"); try{await calPost("join",{id:m.id});}catch(e){toast(e.message);}}
-function calFocusCard(){if(view!=="dash")go("dash"); setTimeout(()=>{const c=$("#calCard"); if(!c){toast(calCfg().enabled===false?"The Outlook calendar is off. Turn it on in Settings.":"Outlook calendar isn't available on this PC");return;}
-  c.scrollIntoView({block:"nearest",behavior:"smooth"}); const rows=[...c.querySelectorAll(".dcal")]; const pick=rows.find(r=>!r.classList.contains("past"))||rows[0];
-  if(pick){document.querySelectorAll("#dashView .drow.sel,#dashView .dcal.sel").forEach(x=>x.classList.remove("sel")); pick.classList.add("sel"); cal.sel=pick.dataset.mid; dash.sel=null;}},80);}
+function calFocusCard(){const here=view==="dash"||view==="review"||(view==="tasks"&&(current==="today"||current==="upcoming"));
+  if(!here)go("today");
+  setTimeout(()=>{const root=view==="dash"?"#dashView":view==="review"?"#reviewView":"#list";
+    const rows=[...document.querySelectorAll(root+" .dcal")];
+    if(!rows.length){toast(calCfg().enabled===false?"The Outlook calendar is off. Turn it on in Settings.":"Outlook calendar isn't available on this PC, or there's nothing on the calendar in this view");return;}
+    const pick=rows.find(r=>!r.classList.contains("past"))||rows[0];
+    document.querySelectorAll(".drow.sel,.dcal.sel,.task.sel").forEach(x=>x.classList.remove("sel")); pick.classList.add("sel"); cal.sel=pick.dataset.mid; dash.sel=null; selTask=null;
+    pick.scrollIntoView({block:"nearest",behavior:"smooth"});},here?80:120);}
 function calToTask(m){const past=Date.now()>=+calD(m.start); let kind=past?"follow":"prep";
   const s=calD(m.start); let tm=""; if(kind==="prep"&&!m.all_day&&m.start.slice(0,10)===todayStr()){const d=new Date(+s-15*60000); if(+d>Date.now())tm=pad2(d.getHours())+":"+pad2(d.getMinutes());}
   const title=()=>(kind==="prep"?"Prep for: ":"Follow up on: ")+m.subject+(m.all_day?"":" ("+hm12(s)+")");
@@ -2978,8 +3100,8 @@ function calSettingsHtml(){const c=calCfg(), st=cal.st||{}, s0=c.enabled===false
   const pill={ok:["Connected","ok"],ready:["Connected","ok"],no_profile:["Not signed in","bad"],not_installed:["Not available","bad"],not_windows:["Not available","bad"],busy:["Busy",""],timeout:["Busy",""],error:["Problem","bad"],off:["Off",""],never:["Not checked",""]}[s0]||["\u2026",""];
   const unav=st.known&&!st.available&&c.enabled!==false;
   return `<div class="ssec" id="sCalSec">${ICON.calw}<span>Outlook calendar</span><span class="pill ${pill[1]}">${pill[0]}</span></div>
-  <div class="srow"><div class="st"><b>Show my meetings</b><small>Today's meetings on the dashboard with a Join button, read from classic Outlook on this PC (the new Outlook shares the same calendar). Also lets you put a task on your calendar. Nothing is sent anywhere and no invitations ever go out.</small></div><div class="toggle${c.enabled!==false?" on":""}" id="sCalOn"><div class="sw"></div></div></div>
-  <div class="srow"><div class="st"><b>Days to show</b><small>Today only, or today plus the next few days underneath.</small></div><select class="field" id="sCalDays">${[[1,"Today only"],[3,"Today + 2 days"],[5,"Today + 4 days"],[7,"The next 7 days"]].map(([n,l])=>`<option value="${n}"${+c.days===n?" selected":""}>${l}</option>`).join("")}</select></div>
+  <div class="srow"><div class="st"><b>Show my meetings</b><small>Meetings from classic Outlook on this PC (the new Outlook shares the same calendar) appear on Today, Upcoming (the week, grouped by day), the dashboard and Weekly review, with a Join button for Teams or Zoom. Also lets you put a task on your calendar. Nothing is sent anywhere and no invitations ever go out.</small></div><div class="toggle${c.enabled!==false?" on":""}" id="sCalOn"><div class="sw"></div></div></div>
+  <div class="srow"><div class="st"><b>Days to show on the dashboard</b><small>On the dashboard card: today only, or today plus the next few days underneath. Today, Upcoming and Weekly review always use the week.</small></div><select class="field" id="sCalDays">${[[1,"Today only"],[3,"Today + 2 days"],[5,"Today + 4 days"],[7,"The next 7 days"]].map(([n,l])=>`<option value="${n}"${+c.days===n?" selected":""}>${l}</option>`).join("")}</select></div>
   ${unav?`<div class="srow"><div class="st"><small>${st.state==="no_profile"?"Classic Outlook is installed but not signed in, so the meetings card is hidden. Sign in to classic Outlook once (Email \u2192 Set up classic Outlook), then come back.":"Classic Outlook isn't available on this PC, so the meetings card is hidden. Everything else works as usual."}</small></div></div>`:""}`;}
 function wireCalSettings(m){const put=(patch)=>{data.settings=Object.assign(settings(),{calendar:Object.assign(calCfg(),patch)}); saveNow().then(()=>loadCal(true),()=>toast("Couldn't save"));};
   m.querySelector("#sCalOn").onclick=e=>{const on=calCfg().enabled===false; e.currentTarget.classList.toggle("on",on); put({enabled:on}); toast(on?"Outlook calendar on":"Outlook calendar off");};
@@ -3148,7 +3270,8 @@ function renderReview(){const [S,E]=weekRange(rv.offset); const fmt=s=>parseYmd(
   const slipped=data.tasks.filter(t=>!t.done&&t.due&&t.due<td&&t.due<=E);
   const next=data.tasks.filter(t=>!t.done&&t.due&&t.due>=NS&&t.due<=NE).sort((a,b)=>(a.due+(a.due_time||"")).localeCompare(b.due+(b.due_time||"")));
   const ft=focusMinutes(S,E);
-  const s=el("div","stats"); for(const [l,n,c] of [["Done this week",done.length,"var(--ok)"],["Slipped / overdue",slipped.length,"var(--urgent)"],["Due next week",next.length,"var(--accent2)"],["Focused time",fmtMin(ft),"var(--accent)"]]){
+  const meets=reviewMeetings(), mmin=meetingMinutes(meets);
+  const s=el("div","stats"); for(const [l,n,c] of [["Done this week",done.length,"var(--ok)"],["Slipped / overdue",slipped.length,"var(--urgent)"],["Due next week",next.length,"var(--accent2)"],["Meetings",meets.length,"var(--accent2)"],["Meeting time",fmtMin(mmin),"var(--accent)"],["Focused time",fmtMin(ft),"var(--accent)"]]){
     const d=el("div","stat"); d.style.setProperty("--c",c); d.append(el("div","n",String(n)),el("div","l",l)); d.querySelector(".n").style.color=c; s.append(d);} w.append(s);
   const nav=el("div","toolbar"); const wk=el("div","wk"); const pb=el("button","btn ghost sm","\u2190 Previous"); pb.type="button"; pb.onclick=()=>{rv.offset--; rv.recap=null; renderReview(); loadRecap(false);};
   const nb=el("button","btn ghost sm","Next \u2192"); nb.type="button"; nb.disabled=rv.offset>=0; nb.onclick=()=>{if(rv.offset<0){rv.offset++; rv.recap=null; renderReview(); loadRecap(false);}};
@@ -3169,6 +3292,13 @@ function renderReview(){const [S,E]=weekRange(rv.offset); const fmt=s=>parseYmd(
   const c1=dCard("checkc","var(--ok)","Done this week",done.length,null); if(!done.length)c1.append(el("div","dempty","Nothing marked done in this week yet.")); list(c1,[...done].sort((a,b)=>(b.completed||"").localeCompare(a.completed||"")),t=>relDay((t.completed||"").slice(0,10))); g.append(c1);
   const c2=dCard("alarm","var(--urgent)","Slipped / overdue",slipped.length,["Overdue",()=>go("overdue"),"G then O"]); if(!slipped.length)c2.append(dEmpty("Nothing slipped. Great job.")); list(c2,[...slipped].sort((a,b)=>a.due.localeCompare(b.due)),t=>relDay(t.due)); g.append(c2);
   const c3=dCard("up","var(--accent2)","Next week",next.length,["Upcoming",()=>go("upcoming"),"G then U"]); if(!next.length)c3.append(el("div","dempty","Nothing due next week yet. Give your top tasks a date.")); list(c3,next,t=>relDay(t.due)+(t.due_time?" \u00b7 "+fmtTime(t.due_time):"")); g.append(c3);
+  const cM=dCard("calw","var(--accent2)","Meetings this week",meets.length||null,["Upcoming",()=>go("upcoming"),"G then U"]);
+  if(!calMaybe())cM.append(el("div","dempty","Outlook calendar is off or not available on this PC."));
+  else if(!cal.st||!cal.st.known){cM.append(el("div","shimmer"),el("div","shimmer"));}
+  else if(!meets.length)cM.append(dEmpty("No Outlook meetings in this week."));
+  else{let last=""; for(const m of meets){const d=m.start.slice(0,10); if(d!==last){cM.append(el("div","dsub",relDay(d))); last=d;} cM.append(calRow(m));}
+    const mf=el("div","dfoot"); const info=el("span"); info.textContent=meets.length+" meeting"+(meets.length===1?"":"s")+" \u00b7 "+fmtMin(mmin)+" in meetings"+(ft?" \u00b7 "+fmtMin(ft)+" focused":"")+" \u00b7 read-only"; mf.append(info); cM.append(mf);}
+  g.append(cM);
   const c4=dCard("timer","var(--accent)","Time per project",ft?fmtMin(ft):null,null);
   const per=[...data.projects.map(p=>({p,m:focusMinutes(S,E,p.id)})),{p:{name:"No project",color:"#8a93a8"},m:(data.focus_log||[]).filter(x=>{const d=(x.start||"").slice(0,10); return d>=S&&d<=E&&!proj(x.project_id);}).reduce((a,x)=>a+(+x.minutes||0),0)}].filter(x=>x.m>0).sort((a,b)=>b.m-a.m);
   if(!per.length)c4.append(el("div","dempty","No focus time logged this week. Select a task on the dashboard and press F."));
@@ -3176,19 +3306,23 @@ function renderReview(){const [S,E]=weekRange(rv.offset); const fmt=s=>parseYmd(
   for(const {p,m} of per){const r2=el("div","hbar"); const nm=el("span","nm"); const d=el("span","dot"); d.style.background=p.color; const t=el("span"); t.textContent=p.name; nm.append(d,t);
     const tr=el("div","tr"); const sp=el("span"); sp.style.cssText=`width:${m/mx*100}%;background:${p.color}`; tr.append(sp); const v=el("span","v"); v.textContent=fmtMin(m); r2.append(nm,tr,v); c4.append(r2);}
   g.append(c4);}
-function reviewKey(e,k){if(k==="["){e.preventDefault(); rv.offset--; rv.recap=null; renderReview(); loadRecap(false); return;}
-  if(k==="]"){e.preventDefault(); if(rv.offset<0){rv.offset++; rv.recap=null; renderReview(); loadRecap(false);} return;}
+function reviewKey(e,k){if(k==="["){e.preventDefault(); rv.offset--; rv.recap=null; renderReview(); loadRecap(false); loadReviewCal(); return;}
+  if(k==="]"){e.preventDefault(); if(rv.offset<0){rv.offset++; rv.recap=null; renderReview(); loadRecap(false); loadReviewCal();} return;}
+  if(k==="m"||k==="M"){e.preventDefault(); if(calCfg().enabled!==false)calRefresh(); calFocusCard(); return;}
+  const mrow=document.querySelector("#reviewView .dcal.sel"), mt=mrow&&reviewMeetings().concat(calItems()).find(x=>x.id===mrow.dataset.mid);
+  if(mt&&(k==="Enter"||k==="o")){e.preventDefault(); if(mt.join_url)calJoin(mt); else toast("This meeting has no online join link"); return;}
+  if(mt&&(k==="a"||k==="A")){e.preventDefault(); calToTask(mt); return;}
   if(k==="a"||k==="A"){e.preventDefault(); if(aiOn()&&aiCfg().provider==="openai_compatible")loadRecap(true); else toast("Set up AI in Reminders & settings to use the AI recap"); return;}
-  const rows=[...document.querySelectorAll("#reviewView .drow")]; if(!rows.length)return;
-  if(k==="j"||k==="k"||k==="ArrowDown"||k==="ArrowUp"){e.preventDefault(); const d=(k==="j"||k==="ArrowDown")?1:-1; let i=rows.findIndex(r=>r.classList.contains("sel")); i=i<0?(d>0?0:rows.length-1):Math.max(0,Math.min(rows.length-1,i+d)); rows.forEach(r=>r.classList.remove("sel")); rows[i].classList.add("sel"); dash.sel=rows[i].dataset.id; rows[i].scrollIntoView({block:"nearest"}); return;}
+  const rows=[...document.querySelectorAll("#reviewView .drow, #reviewView .dcal")]; if(!rows.length)return;
+  if(k==="j"||k==="k"||k==="ArrowDown"||k==="ArrowUp"){e.preventDefault(); const d=(k==="j"||k==="ArrowDown")?1:-1; let i=rows.findIndex(r=>r.classList.contains("sel")); i=i<0?(d>0?0:rows.length-1):Math.max(0,Math.min(rows.length-1,i+d)); rows.forEach(r=>r.classList.remove("sel")); rows[i].classList.add("sel"); if(rows[i].dataset.mid){cal.sel=rows[i].dataset.mid; dash.sel=null;} else {dash.sel=rows[i].dataset.id; cal.sel=null;} rows[i].scrollIntoView({block:"nearest"}); return;}
   const row=document.querySelector("#reviewView .drow.sel"), t=row&&data.tasks.find(x=>x.id===row.dataset.id); if(!t)return;
   if(k==="Enter"||k==="o"){e.preventDefault(); openTask(t);}}
 /* tour */
-const TOUR=[["grid","Your dashboard","Everything for today in one place: what's overdue or due, your schedule, priorities by project, new emails and a brief for the day.",[["Ctrl+D or G then D","Dashboard"],["B","AI brief"]]],
+const TOUR=[["grid","Your dashboard","An overall view of today and this week: Outlook meetings, what's overdue or due, the week ahead, priorities by project, new emails and a brief for the day.",[["Ctrl+D or G then D","Dashboard"],["B","AI brief"]]],
   ["edit","Add tasks fast","Type a task and press Enter. Pick a priority, a due date and time for a reminder, and make it repeat (daily, weekdays, weekly or monthly).",[["N","New task"],["Y","Repeat the selected task"]]],
   ["spark","Quick add from anywhere","Press Ctrl+Alt+N anywhere in Windows, even with this window closed, to pop up a tiny box. Try \u201cCall Sam tomorrow 3pm high\u201d.",[["Ctrl+Alt+N","Quick add (anywhere)"],["Ctrl+Alt+T","Open Work To-Do"]]],
   ["timer","Focus timer","Select a task on the dashboard and press F for a 25-minute focus round and a 5-minute break. Time is logged per task and project.",[["F","Start focus on the selected task"],["Shift+F","Pause / resume"]]],
-  ["review","Weekly review","See what got done, what slipped, what's next week and where your time went. Ask AI for a recap if you've set it up.",[["G then W","Weekly review"],["A","AI recap"]]],
+  ["review","Weekly review","See what got done, what was not done, the week's Outlook meetings and time spent, and focused time per project. Ask AI for a recap if you've set it up.",[["G then W","Weekly review"],["A","AI recap"]]],
   ["save","Back up and restore","Save everything to one file whenever you like, and restore it on any PC. Restoring always keeps a copy of what was there first.",[["Ctrl+Shift+E","Back up"],["Ctrl+Shift+O","Restore"]]],
   ["sun","Make it yours","Switch between light and dark and pick an accent colour. Press ? any time for every shortcut, and replay this tour from there.",[["Ctrl+Shift+L","Light / dark"],["?","All shortcuts"]]]];
 let tourI=0;
@@ -3334,9 +3468,12 @@ function newTask(){if(view!=="tasks"){view="tasks";render();} const t=$("#tTitle
 function newNote(){if(view!=="notes"){view="notes";render();} $(".main").scrollTo({top:0,behavior:"smooth"}); $("#nTitle").focus();}
 function focusSearch(){if(view==="dash")go("all"); const q=$("#q"); q.focus(); q.select();}
 function selCard(){return selTask&&document.querySelector(`#list .task[data-id="${selTask}"]`);}
-function moveSel(d){const cards=[...document.querySelectorAll("#list .task")]; if(!cards.length)return;
-  let i=cards.findIndex(c=>c.dataset.id===selTask); i=i<0?(d>0?0:cards.length-1):Math.max(0,Math.min(cards.length-1,i+d));
-  cards.forEach(c=>c.classList.remove("sel")); cards[i].classList.add("sel"); selTask=cards[i].dataset.id; cards[i].scrollIntoView({block:"nearest",behavior:"smooth"});}
+function moveSel(d){const cards=[...document.querySelectorAll("#list .task, #list .dcal")]; if(!cards.length)return;
+  let i=cards.findIndex(c=>c.classList.contains("sel")||c.dataset.id===selTask||(cal.sel&&c.dataset.mid===cal.sel));
+  i=i<0?(d>0?0:cards.length-1):Math.max(0,Math.min(cards.length-1,i+d));
+  cards.forEach(c=>c.classList.remove("sel")); cards[i].classList.add("sel");
+  if(cards[i].dataset.mid){cal.sel=cards[i].dataset.mid; selTask=null;} else {selTask=cards[i].dataset.id; cal.sel=null;}
+  cards[i].scrollIntoView({block:"nearest",behavior:"smooth"});}
 const selT=()=>data.tasks.find(t=>t.id===selTask);
 document.addEventListener("keydown",e=>{
   if(e.defaultPrevented)return;
@@ -3365,6 +3502,7 @@ document.addEventListener("keydown",e=>{
     if(e.shiftKey&&lk==="u"){e.preventDefault(); if(upd&&upd.available&&upd.can_apply)applyUpdate(); else checkUpdates(); return;}
     return;}
   if(typing||e.altKey||ctrl)return;
+  if((k==="m"||k==="M")&&!gPending&&calCfg().enabled!==false&&view!=="review"){e.preventDefault(); calRefresh(); calFocusCard(); return;}
   if(gPending&&Date.now()-gPending<1500&&k.toLowerCase()==="m"){gPending=0; e.preventDefault(); calFocusCard(); return;}
   if(gPending&&Date.now()-gPending<1500){gPending=0; const dest={a:"all",t:"today",u:"upcoming",o:"overdue",n:"notes",i:"ai",e:"email",d:"dash",w:"review"}[k.toLowerCase()]; if(dest){e.preventDefault();go(dest);} return;}
   gPending=0;
@@ -3390,6 +3528,9 @@ document.addEventListener("keydown",e=>{
   if(view!=="tasks")return;
   if(k==="j"||k==="ArrowDown"){e.preventDefault();moveSel(1);return;}
   if(k==="k"||k==="ArrowUp"){e.preventDefault();moveSel(-1);return;}
+  const mrow=document.querySelector("#list .dcal.sel"), mt=mrow&&calItems().find(x=>x.id===mrow.dataset.mid);
+  if(mt){if(k==="Enter"||k==="o"){e.preventDefault(); if(mt.join_url)calJoin(mt); else toast("This meeting has no online join link"); return;}
+    if(k==="a"||k==="A"){e.preventDefault(); calToTask(mt); return;} return;}
   const t=selT(), card=selCard(); if(!t||!card)return;
   if(k==="x"||k===" "){e.preventDefault(); toggleDone(t,card); return;}
   if(k==="e"||k==="Enter"){e.preventDefault(); const tt=card.querySelector(".ttl"); tt.focus(); const r=document.createRange(); r.selectNodeContents(tt); r.collapse(false); const s=getSelection(); s.removeAllRanges(); s.addRange(r); return;}
@@ -3408,7 +3549,9 @@ document.addEventListener("keydown",e=>{
   applyTheme(themeNow().theme,themeNow().accent);
   applyHash(); render(); if(JSON.stringify(data)!==before)save(); if(view==="tasks"&&$("#modalBack").hidden)$("#tTitle").focus();
   const ready=prof().setup_done;
-  wireEmailDrop(); if(ready&&emCfg().auto)refreshEmail(false); else loadInbox(); if(view==="dash")dashOpen(); else if(ready&&calCfg().enabled!==false)loadCal(false); loadUpdate(); renderFocus(); pollRev();
+  wireEmailDrop(); if(ready&&emCfg().auto)refreshEmail(false); else loadInbox(); if(view==="dash")dashOpen(); else if(ready&&calCfg().enabled!==false)loadCal(false);
+  if(view==="review"){loadRecap(false); if(calCfg().enabled!==false)loadReviewCal();}
+  loadUpdate(); renderFocus(); pollRev();
   if(!ready)openWizard(); else if(!onb().tour_seen&&$("#modalBack").hidden)setTimeout(startTour,500);})();
 setInterval(()=>{if(emCfg().auto&&prof().setup_done)refreshEmail(false);},600000);
 setInterval(()=>{if(calCfg().enabled!==false&&prof().setup_done&&document.visibilityState==="visible")loadCal(false);},300000);

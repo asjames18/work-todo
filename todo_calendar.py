@@ -1,8 +1,9 @@
 """Work To-Do: Outlook calendar (stdlib only).
 
-- Reads your meetings for today (optionally the next few days) from classic Outlook through outlook_calendar.ps1, run as a
-  hidden PowerShell subprocess with a 20 second timeout, in a background thread. Results are cached in memory for 5 minutes;
-  nothing about your meetings is written to disk or to any log.
+- Reads your meetings for a date range from classic Outlook through outlook_calendar.ps1, run as a hidden PowerShell
+  subprocess with a 20 second timeout, in a background thread. Results are cached in memory for 5 minutes, per range;
+  nothing about your meetings is written to disk or to any log. The default range is this Monday through seven days after
+  today (covers Today, Upcoming and this week's review). A specific start/end (WTD_FROM / WTD_TO) is used for other weeks.
 - Join links come from the item's online-meeting fields, otherwise from Teams / Zoom / Google Meet / Webex links in the
   location or body (Outlook Safe Links are unwrapped).
 - "Add to calendar" makes ONE plain appointment (no attendees, so no invitation is sent; it is saved, never sent) and the
@@ -19,6 +20,7 @@ TIMEOUT = int(os.environ.get("TODO_CAL_TIMEOUT", "20"))
 CACHE_SECONDS = 300
 DEFAULT_CAL = {"enabled": True, "days": 1}
 DAY_CHOICES = (1, 3, 5, 7)
+MAX_RANGE_DAYS = 14
 REMINDER_CHOICES = (-1, 0, 5, 10, 15, 30, 60)
 UNAVAILABLE = ("not_windows", "not_installed", "no_profile")
 TRANSIENT = ("busy", "timeout", "error")
@@ -203,82 +205,266 @@ def parse_meetings(res):
     return out
 
 
+# ------------------------------------------------------------------ ranges, grouping, weekly stats
+def _parse_date(s):
+    if isinstance(s, dt.datetime):
+        return s.date()
+    if isinstance(s, dt.date):
+        return s
+    try:
+        return dt.date.fromisoformat(str(s)[:10])
+    except (TypeError, ValueError):
+        return None
+
+
+def parse_fetch_range(days=None, start=None, end=None, today=None):
+    """Inclusive (start, end) dates for a fetch. Prefer start/end; otherwise today for `days` days (1-14)."""
+    today = today or dt.date.today()
+    s, e = _parse_date(start), _parse_date(end)
+    try:
+        d = int(days)
+    except (TypeError, ValueError):
+        d = 1
+    d = 1 if d < 1 else MAX_RANGE_DAYS if d > MAX_RANGE_DAYS else d
+    if s and e:
+        if e < s:
+            s, e = e, s
+        if (e - s).days > MAX_RANGE_DAYS - 1:
+            e = s + dt.timedelta(days=MAX_RANGE_DAYS - 1)
+        return s, e
+    if s and not e:
+        return s, s + dt.timedelta(days=d - 1)
+    if e and not s:
+        return e - dt.timedelta(days=d - 1), e
+    return today, today + dt.timedelta(days=d - 1)
+
+
+def primary_range(today=None):
+    """This Monday through seven days after today: current-week review plus a rolling week ahead."""
+    today = today or dt.date.today()
+    monday = today - dt.timedelta(days=today.weekday())
+    end = today + dt.timedelta(days=7)
+    if (end - monday).days > MAX_RANGE_DAYS - 1:
+        end = monday + dt.timedelta(days=MAX_RANGE_DAYS - 1)
+    return monday, end
+
+
+def week_bounds(offset=0, today=None):
+    """Monday-Sunday inclusive for this week (offset 0), last week (-1), and so on."""
+    today = today or dt.date.today()
+    monday = today - dt.timedelta(days=today.weekday()) + dt.timedelta(weeks=int(offset or 0))
+    return monday, monday + dt.timedelta(days=6)
+
+
+def fetch_env(start, end):
+    """Env vars for the script's fetch action: WTD_FROM / WTD_TO (inclusive yyyy-MM-dd) and WTD_DAYS."""
+    s, e = parse_fetch_range(start=start, end=end)
+    return {"WTD_FROM": s.isoformat(), "WTD_TO": e.isoformat(), "WTD_DAYS": str((e - s).days + 1)}
+
+
+def meetings_between(items, start, end):
+    """Meetings that overlap the inclusive start-end calendar dates."""
+    s, e = _parse_date(start), _parse_date(end)
+    if not s or not e:
+        return []
+    if e < s:
+        s, e = e, s
+    lo, hi = dt.datetime.combine(s, dt.time.min), dt.datetime.combine(e + dt.timedelta(days=1), dt.time.min)
+    out = []
+    for m in items or []:
+        a, b = _parse_dt(m.get("start")), _parse_dt(m.get("end")) or _parse_dt(m.get("start"))
+        if a and b and a < hi and b > lo:
+            out.append(m)
+    return out
+
+
+def meetings_on(items, day=None):
+    return meetings_between(items, day or dt.date.today(), day or dt.date.today())
+
+
+def day_label(iso, today=None):
+    today = today or dt.date.today()
+    d = _parse_date(iso)
+    if not d:
+        return str(iso or "")
+    diff = (d - today).days
+    if diff == 0:
+        return "Today"
+    if diff == 1:
+        return "Tomorrow"
+    if diff == -1:
+        return "Yesterday"
+    if 0 < diff < 7:
+        return d.strftime("%A, %b %d").replace(" 0", " ")
+    return d.strftime("%a, %b %d").replace(" 0", " ")
+
+
+def group_by_day(items, today=None):
+    """[{date, label, items}] in start-date order. Items are assumed already sorted."""
+    today = today or dt.date.today()
+    groups, last = [], None
+    for m in items or []:
+        d = (m.get("start") or "")[:10]
+        if not d:
+            continue
+        if d != last:
+            groups.append({"date": d, "label": day_label(d, today), "items": []})
+            last = d
+        groups[-1]["items"].append(m)
+    return groups
+
+
+def week_stats(items, start=None, end=None):
+    """Count and duration of meetings in an inclusive date range (all-day events count but add no hours)."""
+    meets = meetings_between(items, start, end) if start and end else list(items or [])
+    minutes = timed = all_day = 0
+    for m in meets:
+        if m.get("all_day"):
+            all_day += 1
+            continue
+        a, b = _parse_dt(m.get("start")), _parse_dt(m.get("end"))
+        if a and b and b > a:
+            minutes += int((b - a).total_seconds() // 60)
+            timed += 1
+    hours = round(minutes / 60.0, 1)
+    if minutes >= 60:
+        label = f"{minutes // 60}h" + (f" {minutes % 60}m" if minutes % 60 else "")
+    elif minutes:
+        label = f"{minutes}m"
+    else:
+        label = "0m"
+    return {"count": len(meets), "timed": timed, "all_day": all_day, "minutes": minutes, "hours": hours, "hours_label": label}
+
+
 # ------------------------------------------------------------------ cache + background reader
 class Calendar:
-    """In-memory cache of the meetings list. refresh() never blocks the caller unless wait=True (tests)."""
+    """In-memory cache of meetings, keyed by inclusive date range. refresh() never blocks unless wait=True (tests)."""
 
     def __init__(self, runner=None, clock=time.time, ttl=CACHE_SECONDS):
         self.runner = runner or run_ps
         self.clock = clock
         self.ttl = ttl
         self._lock = threading.Lock()
+        self._slots = {}
         self.running = False
         self.state = {"state": "never"}
         self.items = []
         self.fetched_at = 0.0
         self.days = 0
         self.day = ""
+        self.range = None
 
-    def fresh(self, days):
-        return (self.state.get("state") in ("ok",) + UNAVAILABLE and self.days == days and self.day == dt.date.today().isoformat()
-                and self.clock() - self.fetched_at < self.ttl)
+    def _key(self, start, end):
+        return (start.isoformat(), end.isoformat())
 
-    def refresh(self, settings, force=False, wait=False):
-        """Start a background read if the cache is stale (or force). Returns True if a read started."""
+    def _slot(self, start, end):
+        k = self._key(start, end)
+        return self._slots.setdefault(k, {"state": {"state": "never"}, "items": [], "fetched_at": 0.0,
+                                          "start": start, "end": end, "day": ""})
+
+    def _slot_fresh(self, slot):
+        return (slot and slot["state"].get("state") in ("ok",) + UNAVAILABLE and slot["day"] == dt.date.today().isoformat()
+                and self.clock() - slot["fetched_at"] < self.ttl)
+
+    def _covering(self, start, end, fresh_only=True):
+        """Exact slot, or a cached wider range that covers it."""
+        exact = self._slots.get(self._key(start, end))
+        if exact and (not fresh_only or self._slot_fresh(exact)):
+            return exact
+        cover = None
+        for slot in self._slots.values():
+            if slot["start"] <= start and slot["end"] >= end and (not fresh_only or self._slot_fresh(slot)):
+                if cover is None or (slot["end"] - slot["start"]) < (cover["end"] - cover["start"]):
+                    cover = slot
+        if cover:
+            return cover
+        return exact if not fresh_only else None
+
+    def fresh(self, days=None, start=None, end=None):
+        s, e = parse_fetch_range(days, start, end)
+        return self._covering(s, e, fresh_only=True) is not None
+
+    def refresh(self, settings, force=False, wait=False, start=None, end=None):
+        """Start a background read if the cache for this range is stale (or force). Returns True if a read started."""
         if not settings.get("enabled"):
             return False
-        if not force and self.fresh(settings["days"]):
+        s, e = parse_fetch_range(settings.get("days"), start, end)
+        if not force and self.fresh(start=s, end=e):
             return False
         if not self._lock.acquire(blocking=False):
             return False
         self.running = True
-        th = threading.Thread(target=self._work, args=(settings["days"],), daemon=True)
+        th = threading.Thread(target=self._work, args=(s, e), daemon=True)
         th.start()
         if wait:
             th.join()
         return True
 
-    def _work(self, days):
+    def _work(self, start, end):
         started = self.clock()
         try:
             try:
-                res = self.runner("fetch", WTD_DAYS=days)
+                res = self.runner("fetch", **fetch_env(start, end))
             except Exception:
                 res = {"state": "error", "error": "couldn't read the calendar"}
             st = str((res or {}).get("state") or "error")
             status = {"state": st, "checked": dt.datetime.now().replace(microsecond=0).isoformat(), "seconds": round(self.clock() - started, 1)}
             if res.get("error"):
                 status["error"] = str(res["error"])[:200]
+            slot = self._slot(start, end)
             if st == "ok":
-                self.items = parse_meetings(res)
-                self.days = days
-                self.day = dt.date.today().isoformat()
+                slot["items"] = parse_meetings(res)
+                slot["day"] = dt.date.today().isoformat()
             elif st in UNAVAILABLE:
-                self.items = []
-                self.days = days
-                self.day = dt.date.today().isoformat()
-            # busy / timeout / error: keep the last good list on screen
+                slot["items"] = []
+                slot["day"] = dt.date.today().isoformat()
+            # busy / timeout / error: keep the last good list on this slot
+            slot["state"] = status
+            slot["fetched_at"] = self.clock()
             self.state = status
-            self.fetched_at = self.clock()
+            self.items = list(slot["items"])
+            self.fetched_at = slot["fetched_at"]
+            self.days = (end - start).days + 1
+            self.day = slot["day"]
+            self.range = (start, end)
         finally:
             self.running = False
             self._lock.release()
 
-    def snapshot(self, settings):
+    def snapshot(self, settings, start=None, end=None):
+        s, e = parse_fetch_range(settings.get("days"), start, end)
         st = self.state.get("state", "never")
         if not settings.get("enabled"):
             st = "off"
+        slot = None if st == "off" else self._covering(s, e, fresh_only=False)
+        if slot and slot["state"].get("state") not in (None, "never"):
+            st = "off" if st == "off" else slot["state"].get("state", st)
+            items = meetings_between(slot["items"], s, e) if st != "off" else []
+            status = dict(slot["state"])
+        else:
+            items = []
+            status = dict(self.state)
+        today = dt.date.today()
+        todays = meetings_on(items, today)
+        week = meetings_between(items, today, today + dt.timedelta(days=7))
         return {"enabled": bool(settings.get("enabled")), "days": settings.get("days", 1), "state": st,
                 "available": st not in UNAVAILABLE + ("off",), "known": st != "never",
-                "status": dict(self.state), "items": list(self.items) if st != "off" else [], "running": self.running,
-                "windows": os.name == "nt", "today": dt.date.today().isoformat()}
+                "status": status, "items": items, "running": self.running,
+                "windows": os.name == "nt", "today": today.isoformat(),
+                "from": s.isoformat(), "to": e.isoformat(),
+                "today_items": todays, "week_items": week,
+                "groups": group_by_day(items, today), "stats": week_stats(items, s, e)}
 
-    def get(self, settings, auto=True):
+    def get(self, settings, auto=True, start=None, end=None):
         if auto:
-            self.refresh(settings)
-        return self.snapshot(settings)
+            self.refresh(settings, start=start, end=end)
+        return self.snapshot(settings, start=start, end=end)
 
     def find(self, mid):
+        for slot in self._slots.values():
+            m = next((x for x in slot["items"] if x["id"] == mid), None)
+            if m:
+                return m
         return next((m for m in self.items if m["id"] == mid), None)
 
 
