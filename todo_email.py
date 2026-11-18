@@ -471,7 +471,7 @@ def fetch_inbox(settings, runner=None):
     """Read the Inbox through classic Outlook and return a new cache dict (does not save)."""
     runner = runner or run_outlook
     started = time.time()
-    res = runner("fetch", days=settings["days"], scan=max(150, settings["max"] * 6))
+    res = runner("fetch", WTD_DAYS=settings["days"], WTD_SCAN=max(150, settings["max"] * 6))   # env names the script reads
     now = dt.datetime.now().replace(microsecond=0).isoformat()
     old = load_cache()
     status = {"state": res.get("state", "error"), "checked": now, "seconds": round(time.time() - started, 1)}

@@ -1,0 +1,413 @@
+"""Work To-Do: Outlook calendar (stdlib only).
+
+- Reads your meetings for today (optionally the next few days) from classic Outlook through outlook_calendar.ps1, run as a
+  hidden PowerShell subprocess with a 20 second timeout, in a background thread. Results are cached in memory for 5 minutes;
+  nothing about your meetings is written to disk or to any log.
+- Join links come from the item's online-meeting fields, otherwise from Teams / Zoom / Google Meet / Webex links in the
+  location or body (Outlook Safe Links are unwrapped).
+- "Add to calendar" makes ONE plain appointment (no attendees, so no invitation is sent; it is saved, never sent) and the
+  task remembers its EntryID. "Remove from calendar" deletes only an appointment this app created for that task.
+If classic Outlook isn't installed or signed in, everything reports "unavailable" and the window hides the calendar card.
+"""
+import datetime as dt, hashlib, os, re, subprocess, threading, time, urllib.parse
+import json
+
+APP_DIR = os.path.dirname(os.path.abspath(__file__))
+PS_SCRIPT = os.path.join(APP_DIR, "outlook_calendar.ps1")
+NO_WINDOW_FLAG = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+TIMEOUT = int(os.environ.get("TODO_CAL_TIMEOUT", "20"))
+CACHE_SECONDS = 300
+DEFAULT_CAL = {"enabled": True, "days": 1}
+DAY_CHOICES = (1, 3, 5, 7)
+REMINDER_CHOICES = (-1, 0, 5, 10, 15, 30, 60)
+UNAVAILABLE = ("not_windows", "not_installed", "no_profile")
+TRANSIENT = ("busy", "timeout", "error")
+BUSY_LABEL = {0: "free", 1: "tentative", 2: "busy", 3: "away", 4: "elsewhere"}
+
+
+class CalendarError(Exception):
+    pass
+
+
+# ------------------------------------------------------------------ settings
+def cal_settings(data):
+    s = dict(DEFAULT_CAL)
+    raw = ((data or {}).get("settings") or {}).get("calendar")
+    if isinstance(raw, dict):
+        for k in DEFAULT_CAL:
+            if k in raw:
+                s[k] = raw[k]
+    s["enabled"] = s["enabled"] is not False
+    try:
+        d = int(s["days"])
+    except (TypeError, ValueError):
+        d = 1
+    s["days"] = d if d in DAY_CHOICES else 1
+    return s
+
+
+def clean_settings(raw):
+    """What the PUT handler keeps for settings.calendar (known keys only)."""
+    if not isinstance(raw, dict):
+        raise ValueError("bad calendar settings")
+    return {k: v for k, v in raw.items() if k in DEFAULT_CAL}
+
+
+# ------------------------------------------------------------------ PowerShell bridge
+def run_ps(action, timeout=None, **env):
+    """Run outlook_calendar.ps1 for one action, hidden. Never raises for Outlook problems; returns a dict with 'state'."""
+    fake = os.environ.get("TODO_CAL_FAKE_PS")   # tests only: a stand-in script
+    if os.name != "nt" and not fake:
+        return {"state": "not_windows"}
+    args = [fake] if fake else ["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", PS_SCRIPT]
+    e = dict(os.environ, WTD_ACTION=action, **{k: str(v) for k, v in env.items()})
+    try:
+        r = subprocess.run(args, capture_output=True, timeout=timeout or TIMEOUT, env=e, cwd=APP_DIR, creationflags=NO_WINDOW_FLAG)
+    except subprocess.TimeoutExpired:
+        return {"state": "timeout"}
+    except OSError:
+        return {"state": "error", "error": "couldn't start PowerShell"}
+    for line in reversed((r.stdout or b"").decode("utf-8", "replace").strip().splitlines()):
+        line = line.strip().lstrip("\ufeff")
+        if line.startswith("{"):
+            try:
+                out = json.loads(line)
+                return out if isinstance(out, dict) else {"state": "error", "error": "bad answer"}
+            except ValueError:
+                break
+    return {"state": "error", "error": "Outlook didn't answer (exit %s)" % r.returncode}
+
+
+# ------------------------------------------------------------------ join links
+URL_RE = re.compile(r"https?://[^\s<>\"'\)\]\}]+", re.I)
+JOIN_PATTERNS = (
+    ("teams", re.compile(r"^https://teams\.microsoft\.com/(l/meetup-join/|meet/|l/meet/)", re.I)),
+    ("teams", re.compile(r"^https://teams\.live\.com/(meet/|l/meetup-join/)", re.I)),
+    ("zoom", re.compile(r"^https://([a-z0-9-]+\.)*zoom(gov)?\.(us|com)/(j|w|s|my|wc/join)/", re.I)),
+    ("meet", re.compile(r"^https://meet\.google\.com/[a-z]{3,4}-[a-z]{4}-[a-z]{3,4}", re.I)),
+    ("webex", re.compile(r"^https://([a-z0-9-]+\.)+webex\.com/(meet/|join/|wbxmjs/joinservice/|[a-z0-9-]+/j\.php|[a-z0-9-]+/m\.php)", re.I)),
+)
+PROVIDER_NAME = {"teams": "Teams", "zoom": "Zoom", "meet": "Google Meet", "webex": "Webex", "link": "Online"}
+
+
+def unwrap(url):
+    """Undo Outlook Safe Links wrapping and trim punctuation that came along from the text."""
+    url = (url or "").strip().rstrip(".,;:!?>")
+    for _ in range(2):
+        p = urllib.parse.urlsplit(url)
+        if p.netloc.lower().endswith("safelinks.protection.outlook.com"):
+            inner = urllib.parse.parse_qs(p.query).get("url")
+            if inner:
+                url = inner[0].strip()
+                continue
+        break
+    return url
+
+
+def safe_url(url):
+    """Only plain https links without control characters or spaces are ever opened."""
+    return bool(url) and len(url) <= 2000 and url.lower().startswith("https://") and not re.search(r"[\s\x00-\x1f\x7f\"<>]", url)
+
+
+def classify_url(url):
+    url = unwrap(url)
+    if not safe_url(url):
+        return None
+    for name, pat in JOIN_PATTERNS:
+        if pat.search(url):
+            return name
+    return None
+
+
+def find_join_url(online=(), texts=()):
+    """(url, provider) for the first meeting link found: online-meeting fields first, then links in the location/body."""
+    cands = []
+    for v in online or ():
+        if isinstance(v, str):
+            cands.extend(URL_RE.findall(v) or [v])
+    for t in texts or ():
+        if isinstance(t, str):
+            cands.extend(URL_RE.findall(t))
+    for c in cands:
+        u = unwrap(c)
+        prov = classify_url(u)
+        if prov:
+            return u, prov
+    for v in online or ():   # an https online-meeting link from Outlook we don't recognise is still a join link
+        u = unwrap(v) if isinstance(v, str) else ""
+        if safe_url(u):
+            return u, "link"
+    return "", ""
+
+
+# ------------------------------------------------------------------ parsing
+def _parse_dt(s):
+    try:
+        return dt.datetime.fromisoformat(str(s)[:19])
+    except (TypeError, ValueError):
+        return None
+
+
+def _int(v, default=0):
+    try:
+        return int(v)
+    except (TypeError, ValueError):
+        return default
+
+
+def meeting_id(*parts):
+    return hashlib.sha1("\x1f".join(str(p or "") for p in parts).encode("utf-8", "replace")).hexdigest()[:20]
+
+
+def parse_meetings(res):
+    """Turn the script's fetch answer into the list the window shows. Canceled, free and declined items are skipped."""
+    raw = res.get("items") if isinstance(res, dict) else None
+    if isinstance(raw, dict):
+        raw = [raw]
+    out = []
+    for it in raw or []:
+        if not isinstance(it, dict):
+            continue
+        subj = re.sub(r"\s+", " ", str(it.get("subject") or "")).strip()[:300]
+        if _int(it.get("meeting_status")) in (5, 7):   # olMeetingCanceled / olMeetingReceivedAndCanceled
+            continue
+        if re.match(r"(?i)^(canceled|cancelled)\s*:", subj):
+            continue
+        busy = _int(it.get("busy"), 2)
+        resp = _int(it.get("response"))
+        if busy == 0 or resp == 4:   # olFree / olResponseDeclined
+            continue
+        start, end = _parse_dt(it.get("start")), _parse_dt(it.get("end"))
+        if not start:
+            continue
+        if not end or end < start:
+            end = start
+        online = it.get("online") or []
+        urls = it.get("urls") or []
+        online = [online] if isinstance(online, str) else online
+        urls = [urls] if isinstance(urls, str) else urls
+        texts = [str(it.get("location") or "")] + [u for u in urls if isinstance(u, str)] + ([it["body"]] if isinstance(it.get("body"), str) else [])
+        url, prov = find_join_url(online, texts)
+        out.append({
+            "id": meeting_id(it.get("entry_id"), start.isoformat(), subj),
+            "subject": subj or "(no title)",
+            "start": start.isoformat(timespec="seconds"), "end": end.isoformat(timespec="seconds"),
+            "location": re.sub(r"\s+", " ", str(it.get("location") or "")).strip()[:300],
+            "organizer": str(it.get("organizer") or "").strip()[:160],
+            "all_day": bool(it.get("all_day")), "busy": BUSY_LABEL.get(busy, "busy"),
+            "tentative": busy == 1 or resp in (2, 5) and _int(it.get("meeting_status")) in (1, 3),
+            "recurring": bool(it.get("recurring")), "join_url": url, "provider": prov,
+            "provider_name": PROVIDER_NAME.get(prov, ""), "from_task": bool(it.get("wtd")),
+        })
+    out.sort(key=lambda m: (m["start"][:10], not m["all_day"], m["start"], m["end"], m["subject"].lower()))
+    return out
+
+
+# ------------------------------------------------------------------ cache + background reader
+class Calendar:
+    """In-memory cache of the meetings list. refresh() never blocks the caller unless wait=True (tests)."""
+
+    def __init__(self, runner=None, clock=time.time, ttl=CACHE_SECONDS):
+        self.runner = runner or run_ps
+        self.clock = clock
+        self.ttl = ttl
+        self._lock = threading.Lock()
+        self.running = False
+        self.state = {"state": "never"}
+        self.items = []
+        self.fetched_at = 0.0
+        self.days = 0
+        self.day = ""
+
+    def fresh(self, days):
+        return (self.state.get("state") in ("ok",) + UNAVAILABLE and self.days == days and self.day == dt.date.today().isoformat()
+                and self.clock() - self.fetched_at < self.ttl)
+
+    def refresh(self, settings, force=False, wait=False):
+        """Start a background read if the cache is stale (or force). Returns True if a read started."""
+        if not settings.get("enabled"):
+            return False
+        if not force and self.fresh(settings["days"]):
+            return False
+        if not self._lock.acquire(blocking=False):
+            return False
+        self.running = True
+        th = threading.Thread(target=self._work, args=(settings["days"],), daemon=True)
+        th.start()
+        if wait:
+            th.join()
+        return True
+
+    def _work(self, days):
+        started = self.clock()
+        try:
+            try:
+                res = self.runner("fetch", WTD_DAYS=days)
+            except Exception:
+                res = {"state": "error", "error": "couldn't read the calendar"}
+            st = str((res or {}).get("state") or "error")
+            status = {"state": st, "checked": dt.datetime.now().replace(microsecond=0).isoformat(), "seconds": round(self.clock() - started, 1)}
+            if res.get("error"):
+                status["error"] = str(res["error"])[:200]
+            if st == "ok":
+                self.items = parse_meetings(res)
+                self.days = days
+                self.day = dt.date.today().isoformat()
+            elif st in UNAVAILABLE:
+                self.items = []
+                self.days = days
+                self.day = dt.date.today().isoformat()
+            # busy / timeout / error: keep the last good list on screen
+            self.state = status
+            self.fetched_at = self.clock()
+        finally:
+            self.running = False
+            self._lock.release()
+
+    def snapshot(self, settings):
+        st = self.state.get("state", "never")
+        if not settings.get("enabled"):
+            st = "off"
+        return {"enabled": bool(settings.get("enabled")), "days": settings.get("days", 1), "state": st,
+                "available": st not in UNAVAILABLE + ("off",), "known": st != "never",
+                "status": dict(self.state), "items": list(self.items) if st != "off" else [], "running": self.running,
+                "windows": os.name == "nt", "today": dt.date.today().isoformat()}
+
+    def get(self, settings, auto=True):
+        if auto:
+            self.refresh(settings)
+        return self.snapshot(settings)
+
+    def find(self, mid):
+        return next((m for m in self.items if m["id"] == mid), None)
+
+
+# ------------------------------------------------------------------ opening a join link
+def teams_app_registered():
+    """True when the Teams desktop app has registered the msteams: link handler (classic or new Teams)."""
+    try:
+        import winreg
+    except ImportError:
+        return False
+    for root, path in ((winreg.HKEY_CURRENT_USER, r"Software\Classes\msteams"), (winreg.HKEY_CLASSES_ROOT, "msteams")):
+        try:
+            with winreg.OpenKey(root, path):
+                return True
+        except OSError:
+            continue
+    return False
+
+
+def launch_target(url, has_teams=None):
+    """What actually gets opened: Teams meeting links go straight to the Teams app when it's installed; others as https."""
+    url = unwrap(url)
+    if not safe_url(url):
+        raise CalendarError("that meeting link can't be opened from here")
+    if re.match(r"^https://teams\.microsoft\.com/l/", url, re.I):
+        if has_teams if has_teams is not None else teams_app_registered():
+            return "msteams:" + url[len("https://teams.microsoft.com"):]
+    return url
+
+
+def open_url(target, opener=None):
+    if opener:
+        return opener(target)
+    if os.name == "nt":
+        os.startfile(target)   # the normal Windows link handler (Teams app, Zoom app, or your browser)
+    else:
+        import webbrowser
+        webbrowser.open(target)
+
+
+# ------------------------------------------------------------------ task <-> calendar
+def _task(data, task_id):
+    t = next((x for x in data.get("tasks", []) if x.get("id") == task_id), None)
+    if not t:
+        raise CalendarError("that task isn't there any more")
+    return t
+
+
+def appointment_request(data, task_id, start, minutes, reminder):
+    """Validate the dialog's fields and return the env vars for the script's create action. No attendees, ever."""
+    t = _task(data, task_id)
+    if not re.fullmatch(r"[0-9A-Za-z_-]{6,40}", str(task_id)):
+        raise CalendarError("this task's id can't be used for the calendar")
+    if isinstance(t.get("calendar"), dict) and t["calendar"].get("entry_id"):
+        raise CalendarError("this task is already on your calendar. Remove it first to pick a new time.")
+    start = str(start or "")
+    if not re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}", start):
+        raise CalendarError("pick a date and a start time")
+    try:
+        dt.datetime.fromisoformat(start)
+    except ValueError:
+        raise CalendarError("that date or time isn't valid")
+    minutes = _int(minutes, -1)
+    if minutes < 5 or minutes > 720:
+        raise CalendarError("the length must be between 5 minutes and 12 hours")
+    reminder = _int(reminder, -1)
+    if reminder not in REMINDER_CHOICES:
+        reminder = -1
+    lines = [x.strip() for x in str(t.get("title") or "").replace("\r", "").split("\n")]
+    subject = (lines[0] if lines else "")[:250] or "Task"
+    proj = next((p.get("name") for p in data.get("projects", []) if p.get("id") == t.get("project_id")), "")
+    body = "\n".join(x for x in lines[1:] if x)[:1500]
+    body = (body + "\n\n" if body else "") + "Added from Work To-Do" + (" (" + proj + ")" if proj else "") + ". Only you have this on your calendar."
+    return {"WTD_TASKID": task_id, "WTD_START": start, "WTD_MINUTES": minutes, "WTD_REMINDER": reminder,
+            "WTD_SUBJECT": subject, "WTD_BODY": body}
+
+
+def create_appointment(env, runner=None):
+    """Run the script's create action for a validated request. Returns the calendar record to keep on the task."""
+    res = (runner or run_ps)("create", **env)
+    if res.get("state") != "ok" or not re.fullmatch(r"[0-9A-Fa-f]{20,1024}", str(res.get("entry_id") or "")):
+        st = res.get("state")
+        if st in UNAVAILABLE:
+            raise CalendarError("classic Outlook isn't set up on this PC, so tasks can't go on the calendar")
+        if st in ("busy", "timeout"):
+            raise CalendarError("Outlook is busy or didn't answer. If it's showing a prompt, answer it, then try again")
+        raise CalendarError("Outlook couldn't add it (" + str(res.get("error") or st or "error")[:120] + ")")
+    return {"entry_id": res["entry_id"], "start": str(res.get("start") or env["WTD_START"])[:19], "end": str(res.get("end") or "")[:19],
+            "minutes": env["WTD_MINUTES"], "reminder": env["WTD_REMINDER"], "added": dt.datetime.now().replace(microsecond=0).isoformat()}
+
+
+def add_to_calendar(data, task_id, start, minutes, reminder=-1, runner=None):
+    """Validate, create the appointment and store it on the task (in data; the caller saves). Returns the calendar record."""
+    rec = create_appointment(appointment_request(data, task_id, start, minutes, reminder), runner)
+    _task(data, task_id)["calendar"] = rec
+    return rec
+
+
+def delete_appointment(data, task_id, runner=None):
+    """Ask the script to delete the appointment this app made for the task. Returns 'deleted', 'gone' or 'unlinked'.
+    The script itself refuses anything that isn't an appointment this app created for this task."""
+    t = _task(data, task_id)
+    c = t.get("calendar") if isinstance(t.get("calendar"), dict) else {}
+    if not c.get("entry_id"):
+        raise CalendarError("this task isn't on your calendar")
+    res = (runner or run_ps)("delete", WTD_ENTRYID=c["entry_id"], WTD_TASKID=task_id)
+    st = res.get("state")
+    if st == "ok":
+        return "deleted"
+    if st == "gone":
+        return "gone"
+    if st == "not_ours":
+        return "unlinked"   # not an appointment this app made for this task: leave it alone, just forget the link
+    if st in ("busy", "timeout"):
+        raise CalendarError("Outlook is busy or didn't answer. Try again in a moment")
+    raise CalendarError("Outlook couldn't remove it (" + str(res.get("error") or st or "error")[:120] + ")")
+
+
+def remove_from_calendar(data, task_id, runner=None):
+    """delete_appointment(), then forget the link on the task (in data; the caller saves)."""
+    out = delete_appointment(data, task_id, runner)
+    _task(data, task_id).pop("calendar", None)
+    return out
+
+
+def meeting_task_title(m, kind):
+    when = ""
+    s = _parse_dt(m.get("start"))
+    if s and not m.get("all_day"):
+        when = " (" + s.strftime("%I:%M %p").lstrip("0") + ")"
+    prefix = "Prep for" if kind == "prep" else "Follow up on"
+    return prefix + ": " + (m.get("subject") or "meeting") + when

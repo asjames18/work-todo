@@ -7,7 +7,9 @@ Email (todo_email.py + outlook_mail.ps1): a read-only inbox from classic Outlook
 added until you click Add, and no mail is ever sent, moved, deleted or marked read.
 v8 (shareable): first-run setup wizard, "Get set up" checklist, light/dark themes + accents, global quick add (Ctrl+Alt+N,
 owned by reminder.pyw), recurring tasks, focus timer with time logs, weekly review, backup/restore, shortcuts tour and
-optional updates from GitHub Releases (wtd_update.py). Code and data locations come from wtd_paths.py."""
+optional updates from GitHub Releases (wtd_update.py). Code and data locations come from wtd_paths.py.
+v8.1 Outlook calendar (todo_calendar.py + outlook_calendar.ps1): today's meetings on the dashboard with Join links, meeting ->
+task, and task -> a private appointment on your calendar (saved, never sent; no attendees)."""
 import json, os, re, sys, time, threading, subprocess, webbrowser, urllib.request, tempfile
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 
@@ -42,6 +44,13 @@ try:
 except Exception as _e:  # ...and without the email module
     todo_email = None
 _email_lock = threading.Lock()   # one Outlook read at a time
+try:
+    import todo_calendar
+    _cal = todo_calendar.Calendar()
+except Exception as _e:  # ...and without the calendar module
+    todo_calendar = None
+    _cal = None
+_cal_write_lock = threading.Lock()   # one calendar create/delete at a time
 _email_job = {"running": False, "started": 0}
 MAX_UPLOAD = 25 * 1024 * 1024
 VOICE_HELPER = os.path.join(APP_DIR, "voice_helper.py")
@@ -199,6 +208,9 @@ def clean_settings(settings):
     em = out.get("email")
     if em is not None and todo_email is not None:
         out["email"] = todo_email.clean_settings(em)
+    cal = out.get("calendar")
+    if cal is not None and todo_calendar is not None:
+        out["calendar"] = todo_calendar.clean_settings(cal)
     if "theme" in out and out["theme"] not in ("dark", "light"):
         out["theme"] = "dark"
     return out
@@ -412,6 +424,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(200, json.dumps(email_inbox()).encode("utf-8"))
         if self.path == "/api/meetings":  # read-only: Live Transcriber meeting notes
             return self._send(200, json.dumps(meetings_list()).encode("utf-8"))
+        if self.path == "/api/calendar":  # Outlook calendar: cached; a stale cache starts a background read and returns at once
+            return self._send(200, json.dumps(calendar_state()).encode("utf-8"))
         self._send(404)
 
     def _json_body(self):
@@ -485,6 +499,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._ai()
         if self.path.startswith("/api/email/"):
             return self._email()
+        if self.path.startswith("/api/calendar/"):
+            return self._calendar()
         if self.path in ("/api/quick-add", "/api/restore", "/api/backup-now", "/api/setup/ai-key", "/api/review",
                          "/api/update/check", "/api/update/apply"):
             _last_ping[0] = time.time()
@@ -554,6 +570,34 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(404)
             return self._send(200, json.dumps(out).encode("utf-8"))
         except todo_email.EmailError as e:
+            return self._send(400, json.dumps({"error": str(e)}).encode("utf-8"))
+        except Exception as e:
+            if todo_ai is not None and isinstance(e, todo_ai.AIError):
+                return self._send(400, json.dumps({"error": str(e)}).encode("utf-8"))
+            return self._send(400, json.dumps({"error": "bad request"}).encode("utf-8"))
+
+    def _calendar(self):
+        """Every /api/calendar/* POST. Reading is cached; add/remove touch only appointments this app creates."""
+        _last_ping[0] = time.time()
+        if todo_calendar is None:
+            return self._send(500, json.dumps({"error": "the calendar module didn't load"}).encode("utf-8"))
+        route = self.path[len("/api/calendar/"):]
+        try:
+            body = self._json_body()
+            if route == "refresh":
+                out = calendar_refresh()
+            elif route == "join":
+                out = calendar_join(body.get("id"))
+            elif route == "task":
+                out = calendar_task(body)
+            elif route == "add":
+                out = calendar_add(body)
+            elif route == "remove":
+                out = calendar_remove(body)
+            else:
+                return self._send(404)
+            return self._send(200, json.dumps(out).encode("utf-8"), extra={"X-Rev": data_rev()})
+        except todo_calendar.CalendarError as e:
             return self._send(400, json.dumps({"error": str(e)}).encode("utf-8"))
         except Exception as e:
             if todo_ai is not None and isinstance(e, todo_ai.AIError):
@@ -833,6 +877,96 @@ def email_setup_outlook():
     subprocess.Popen([exe], cwd=os.path.dirname(exe))
     return {"ok": True}
 
+
+# ---------------------------------------------------------------- v8.1: Outlook calendar (todo_calendar.py)
+def _cal_cfg(data=None):
+    return todo_calendar.cal_settings(data if data is not None else load_data())
+
+
+def calendar_state():
+    if todo_calendar is None or _cal is None:
+        return {"enabled": False, "state": "not_installed", "available": False, "known": True, "items": [], "running": False}
+    return _cal.get(_cal_cfg())
+
+
+def calendar_refresh():
+    cfg = _cal_cfg()
+    started = _cal.refresh(cfg, force=True)
+    return dict(_cal.snapshot(cfg), started=started)
+
+
+def calendar_join(mid):
+    m = _cal.find(str(mid or ""))
+    if not m or not m.get("join_url"):
+        raise todo_calendar.CalendarError("that meeting has no join link. Refresh and try again.")
+    todo_calendar.open_url(todo_calendar.launch_target(m["join_url"]))
+    return {"ok": True, "provider": m.get("provider", "")}
+
+
+def calendar_task(body):
+    """Add as task from a meeting: the confirm card's Add, validated by the same allowlist as every other add."""
+    if todo_ai is None:
+        raise todo_calendar.CalendarError("the task module didn't load")
+    act = body.get("action")
+    if not isinstance(act, dict) or act.get("type") != "add_task":
+        raise todo_calendar.CalendarError("only adding a task is allowed here")
+    m = _cal.find(str(body.get("meeting_id") or "")) if _cal else None
+    with _data_lock:
+        data = load_data()
+        new, changes, undo = todo_ai.apply_actions(data, [act])
+        tid = (undo.get("added_task_ids") or [""])[0]
+        for t in new.get("tasks", []):
+            if t.get("id") == tid:
+                t["source"] = "calendar"
+                if m:
+                    t["meeting"] = {"subject": m["subject"][:200], "start": m["start"]}
+        save_data(new)
+    return {"data": new, "changes": changes, "undo": undo, "task_id": tid}
+
+
+def calendar_add(body):
+    """Task -> one private appointment (no attendees, saved not sent). Outlook runs outside the data lock."""
+    if body.get("confirm") is not True:
+        raise todo_calendar.CalendarError("confirm first")
+    tid = body.get("task_id")
+    if not _cal_write_lock.acquire(timeout=1):
+        raise todo_calendar.CalendarError("Outlook is still working on the last one")
+    try:
+        env = todo_calendar.appointment_request(load_data(), tid, body.get("start"), body.get("minutes"), body.get("reminder"))
+        rec = todo_calendar.create_appointment(env)
+        with _data_lock:
+            data = load_data()
+            t = next((x for x in data["tasks"] if x.get("id") == tid), None)
+            if t is not None:
+                t["calendar"] = rec
+                save_data(data)
+    finally:
+        _cal_write_lock.release()
+    if _cal:
+        _cal.fetched_at = 0   # the next read shows it
+    return {"data": data, "calendar": rec}
+
+
+def calendar_remove(body):
+    """Deletes only the appointment this app created for the task (the script double-checks), then forgets it."""
+    if body.get("confirm") is not True:
+        raise todo_calendar.CalendarError("confirm first")
+    tid = body.get("task_id")
+    if not _cal_write_lock.acquire(timeout=1):
+        raise todo_calendar.CalendarError("Outlook is still working on the last one")
+    try:
+        res = todo_calendar.delete_appointment(load_data(), tid)
+        with _data_lock:
+            data = load_data()
+            t = next((x for x in data["tasks"] if x.get("id") == tid), None)
+            if t is not None:
+                t.pop("calendar", None)
+                save_data(data)
+    finally:
+        _cal_write_lock.release()
+    if _cal:
+        _cal.fetched_at = 0
+    return {"data": data, "result": res}
 
 
 # ---------------------------------------------------------------- v7: Dashboard (Today at a glance)
@@ -1518,6 +1652,32 @@ mark{background:#ffd43b40;color:inherit;border-radius:3px;padding:0 1px}
 .dmail:hover .ma{opacity:1}
 .dnote{padding:8px;border-radius:10px;cursor:pointer;border-left:3px solid var(--nc,var(--accent));margin:2px 0 6px;background:color-mix(in srgb,var(--ink) 2%,transparent)}
 .dnote:hover{background:color-mix(in srgb,var(--ink) 4%,transparent)}
+/* v8.1: Outlook calendar */
+.dcal{display:flex;align-items:center;gap:12px;padding:9px 8px;border-radius:10px;position:relative;cursor:default}
+.dcal:hover{background:color-mix(in srgb,var(--ink) 3%,transparent)}
+.dcal.sel{background:color-mix(in srgb,var(--accent) 11%,transparent);box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--accent) 40%,transparent)}
+.dcal .ctime{flex:none;width:136px;font-size:12.5px;color:var(--text2);font-variant-numeric:tabular-nums;line-height:1.35;white-space:nowrap}
+.dcal .ctime small{display:block;color:var(--muted);font-size:11.5px;overflow:hidden;text-overflow:ellipsis}
+.dcal .cbar{flex:none;width:3px;align-self:stretch;border-radius:3px;background:var(--cc,var(--accent2));opacity:.9}
+.dcal .cbody{flex:1;min-width:0}
+.dcal .ctt{font-size:13.5px;font-weight:550;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.dcal .cm{display:flex;gap:6px;flex-wrap:wrap;margin-top:4px;align-items:center;color:var(--muted);font-size:12px}
+.dcal .cm .tag{font-size:11.5px;padding:2px 8px}
+.dcal .cm .tag svg{width:11px;height:11px}
+.dcal .cacts{display:flex;gap:6px;align-items:center;flex:none}
+.dcal .cacts .btn{display:inline-flex;gap:6px;align-items:center} .dcal .cacts .btn svg{width:14px;height:14px}
+.dcal .cacts .addt{opacity:.0;transition:opacity .15s} .dcal:hover .cacts .addt,.dcal.sel .cacts .addt,.dcal .cacts .addt:focus-visible{opacity:1}
+.dcal.past{opacity:.5} .dcal.past:hover,.dcal.past.sel{opacity:.85}
+.dcal.now .cbar{background:var(--ok);box-shadow:0 0 10px color-mix(in srgb,var(--ok) 60%,transparent)}
+.cbadge{font-size:10.5px;font-weight:700;letter-spacing:.4px;text-transform:uppercase;padding:2px 8px;border-radius:20px;background:#ffa94d22;color:var(--high)}
+.cbadge.now{background:#3ddc9722;color:var(--ok);animation:cpulse 2s ease-in-out infinite}
+.cbadge.done{background:color-mix(in srgb,var(--ink) 5%,transparent);color:var(--muted)}
+@keyframes cpulse{0%,100%{box-shadow:0 0 0 0 #3ddc9733}50%{box-shadow:0 0 0 4px #3ddc9700}}
+.calnote{color:var(--muted);font-size:12.5px;padding:6px 8px;display:flex;gap:8px;align-items:center}
+.calnote svg{width:14px;height:14px;color:var(--high)}
+.tag.oncal{color:var(--accent2);background:#4fc3ff14;cursor:pointer} .tag.oncal:hover{background:#4fc3ff26}
+.calsum{background:var(--input);border:1px solid var(--line);border-radius:12px;padding:12px 14px;margin:4px 0 12px;line-height:1.55;font-size:13.5px}
+.calsum b{font-size:14.5px} .calsum small{display:block;color:var(--muted);font-size:12px;margin-top:6px}
 .dnote b{font-size:13.5px;display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .dnote .nx{color:var(--muted);font-size:12.5px;margin-top:3px;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;white-space:pre-line}
 .dnote .nw{color:var(--muted);font-size:11.5px;margin-top:4px;display:flex;gap:8px;align-items:center}
@@ -1874,11 +2034,13 @@ function taskCard(t){
     const ti=el("input"); ti.type="time"; ti.value=t.due_time||""; ti.onchange=()=>{t.due_time=ti.value||""; commit();}; tm.append(ti); meta.append(tm);
     const clr=el("button","ibtn",ICON.x); clr.title="Clear due date and time"; clr.style.padding="2px"; clr.onclick=()=>{t.due="";t.due_time="";commit();}; meta.append(clr);}
   if(t.repeat){const rp=el("span","tag rep",ICON.repeat.replace("<svg ",'<svg width="12" height="12" ')); rp.append(document.createTextNode(repLabel(t.repeat))); rp.title="Repeats (Y to change)"; rp.onclick=()=>openRepeat(t); meta.append(rp);}
+  const ct=calTag(t); if(ct)meta.append(ct);
   if(+t.focus_min){const fm=el("span","tag fm",ICON.timer.replace("<svg ",'<svg width="12" height="12" ')); fm.append(document.createTextNode(fmtMin(+t.focus_min))); fm.title="Focused time on this task"; meta.append(fm);}
   body.append(ttl,meta);
   const acts=el("div","acts");
   if(!t.done){const fb=el("button","ibtn",ICON.timer); fb.title="Start a focus timer (F)"; fb.onclick=()=>startFocus(t); acts.append(fb);
-    const rb=el("button","ibtn",ICON.repeat); rb.title="Repeat (Y)"; rb.onclick=()=>openRepeat(t); acts.append(rb);}
+    const rb=el("button","ibtn",ICON.repeat); rb.title="Repeat (Y)"; rb.onclick=()=>openRepeat(t); acts.append(rb);
+    if(calOn()&&!(t.calendar&&t.calendar.entry_id)){const cb=el("button","ibtn",ICON.calp); cb.title="Add to your Outlook calendar (C)"; cb.onclick=()=>openCalAdd(t); acts.append(cb);}}
   const del=el("button","ibtn",ICON.trash); del.title="Delete task";
   del.onclick=()=>deleteTask(t);
   acts.append(del);
@@ -2071,10 +2233,10 @@ function closeModal(){modalKeys=null; $("#modalBack").hidden=true; $("#modal").i
 $("#modalBack").addEventListener("mousedown",e=>{if(e.target.id==="modalBack")closeModal();});
 const SHORTCUTS=[
   ["Anywhere",[["Ctrl+N or N","New task"],["Ctrl+Shift+N or Shift+N","New note"],["Ctrl+F or /","Search"],["?","Show these shortcuts"],["Ctrl+,","Reminders & settings"],["Ctrl+Z","Undo delete, complete or an AI change"],["Ctrl+Shift+A","Ask AI to add a task"],["Esc","Close, cancel or clear"]]],
-  ["Dashboard",[["G then D or Ctrl+D","Dashboard: today at a glance (opens first)"],["B","Brief me with AI (on the dashboard)"],["R","Refresh inbox, meetings and brief"],["J or K","Select a task on the dashboard"],["X","Mark the selected task done"],["Enter","Open the selected task in its project"]]],
+  ["Dashboard",[["G then D or Ctrl+D","Dashboard: today at a glance (opens first)"],["B","Brief me with AI (on the dashboard)"],["R","Refresh inbox, meetings and brief"],["M or G then M","Today's meetings: refresh and jump to them"],["Enter (on a meeting)","Join the online meeting"],["A (on a meeting)","Add a prep or follow-up task"],["J or K","Select a task on the dashboard"],["X","Mark the selected task done"],["Enter","Open the selected task in its project"]]],
   ["New in v8",[["Ctrl+Alt+N","Quick add a task from anywhere in Windows"],["F","Focus timer on the selected task"],["Shift+F","Pause / resume the focus timer"],["Ctrl+Shift+F","Stop the timer and log the time"],["Y","Repeat the selected task"],["G then W","Weekly review ([ and ] change week, A = AI recap)"],["Ctrl+Shift+E","Back up everything to a file"],["Ctrl+Shift+O","Restore from a backup"],["Ctrl+Shift+L","Light / dark theme"],["Ctrl+Shift+K","Next accent colour"],["C","Hide / show the Get set up checklist (dashboard)"],["Ctrl+Shift+U","Install an available update"],["T","Take the tour (in this list)"]]],
   ["Go to",[["G then A","All projects"],["G then T","Today"],["G then U","Upcoming"],["G then O","Overdue"],["G then N","Notes"],["G then I","AI suggestions"],["G then E","Email inbox"],["Ctrl+1 … Ctrl+9","Project 1 to 9 (sidebar order)"],["Shift+P","New project"]]],
-  ["Selected task",[["J or ↓","Next task"],["K or ↑","Previous task"],["X","Mark done / not done"],["E or Enter","Edit the text"],["P","Change priority"],["D","Pick a due date"],["T","Due today"],["Delete","Delete (you can undo)"],["H","Show or hide completed"]]],
+  ["Selected task",[["J or ↓","Next task"],["K or ↑","Previous task"],["X","Mark done / not done"],["E or Enter","Edit the text"],["P","Change priority"],["D","Pick a due date"],["T","Due today"],["C","Add to / remove from your Outlook calendar"],["Delete","Delete (you can undo)"],["H","Show or hide completed"]]],
   ["Typing & Windows",[["Enter","Add the task"],["Shift+Enter","New line in a task"],["Ctrl+Enter","Save a note, or Add in the AI confirm card"],["Ctrl+Shift+Space","Start or stop voice in Ask AI"],["Win+H","Windows voice typing in any box"],["Ctrl+Alt+T","Open Work To-Do from anywhere in Windows"]]],
   ["Email",[["R","Refresh the inbox"],["J or K","Next / previous email"],["A or Enter","Add as task (opens the confirm card)"],["X or Delete","Dismiss (you can undo)"],["O","Open in classic Outlook"],["Ctrl+V","Paste an email to make a task"],["Ctrl+Enter","Make a task from the paste box"]]]];
 function openShortcuts(){const m=openModal('<div class="mh"><div class="logo"><svg viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round"><rect x="2.5" y="6" width="19" height="12" rx="2.5"/><path d="M6.5 10h.01M10 10h.01M13.5 10h.01M17 10h.01M7.5 14h9"/></svg></div><h2>Keyboard shortcuts</h2></div><div class="kgrid" id="kgrid"></div><div class="mfoot">Press <kbd>?</kbd> any time to see this list · <kbd>Esc</kbd> closes it<span style="margin-left:auto"><button type="button" class="btn sm" id="kTour">Take the tour</button> <kbd>T</kbd></span></div>');
@@ -2093,6 +2255,7 @@ async function openSettings(section){const s=settings();
   <div class="mfoot" style="margin-top:12px"><button type="button" class="btn sm" id="sTest">Send a test notification</button><span id="sMsg"></span></div>
   ${v8SettingsHtml()}
   ${emailSettingsHtml()}
+  ${calSettingsHtml()}
   ${aiSettingsHtml()}
   <div class="mfoot"><span style="margin-left:auto"><kbd>Esc</kbd> closes</span></div>`,"narrow");
   const x=el("button","ibtn",ICON.x); x.title="Close (Esc)"; x.onclick=closeModal; m.querySelector(".mh").append(x);
@@ -2105,8 +2268,8 @@ async function openSettings(section){const s=settings();
   const refresh=async()=>{let st={running:false}; try{st=await (await fetch("/api/reminder-status")).json();}catch(e){}
     const p=$("#sStatus"); if(!p)return; p.textContent=st.running?"Running":"Not running"; p.className="pill "+(st.running?"ok":"bad"); $("#sStart").hidden=!!st.running;};
   m.querySelector("#sStart").onclick=async()=>{await post("/api/reminder-start").catch(()=>{}); setTimeout(refresh,1500);};
-  refresh(); wireAISettings(m); wireEmailSettings(m); wireV8Settings(m);
-  const secId={ai:"#sAISec",email:"#sEmSec",profile:"#sProfSec",focus:"#sFocusSec",backup:"#sBackupSec",updates:"#sUpdSec"}[section];
+  refresh(); wireAISettings(m); wireEmailSettings(m); wireCalSettings(m); wireV8Settings(m);
+  const secId={ai:"#sAISec",email:"#sEmSec",calendar:"#sCalSec",profile:"#sProfSec",focus:"#sFocusSec",backup:"#sBackupSec",updates:"#sUpdSec"}[section];
   if(secId)setTimeout(()=>{const x=m.querySelector(secId); if(x)x.scrollIntoView({block:"start",behavior:"smooth"}); if(section==="profile")m.querySelector("#sName").focus();},60);}
 $("#kbBtn").onclick=openShortcuts; $("#setBtn").onclick=()=>openSettings();
 function applyHash(){const h=location.hash.slice(1); if(isSmart(h)){view="tasks";current=h;} else if(h==="notes"||h==="ai"||h==="email"||h==="dash"||h==="review")view=h;
@@ -2213,7 +2376,7 @@ async function askAI(){const t=$("#aiText"); if(!t||!aiOn())return; const text=t
   catch(e){setAIStat("Couldn't read that: "+e.message);} finally{const g=$("#aiGo"); if(g)g.disabled=false;}}
 function setAIStat(s){ai.voiceMsg=s; const x=$("#aiStat"); if(x)x.textContent=s||"Enter parses it · Shift+Enter new line · you check every field before it's added";}
 function openTaskConfirm(task,note,said,opts){opts=opts||{};
-  const m=openModal(`<div class="mh"><div class="logo">${(opts.add?ICON.mail:ICON.spark).replace('stroke="currentColor"','stroke="#fff"')}</div><h2>${esc(opts.heading||"Add this task?")}</h2></div>
+  const m=openModal(`<div class="mh"><div class="logo">${(opts.icon||(opts.add?ICON.mail:ICON.spark)).replace('stroke="currentColor"','stroke="#fff"')}</div><h2>${esc(opts.heading||"Add this task?")}</h2></div>
     <div class="cfsub">${opts.sub?esc(opts.sub):`From: “${esc(said.slice(0,160))}”${task.parsed_by==="model"?" · read by your model":" · read by the built-in parser"}`}</div>
     ${note?`<div class="aistat" style="margin:0 0 10px">${esc(note)}</div>`:""}
     <div class="cflbl">Title (extra lines become notes on the task)</div><textarea class="nbody" id="cfTitle" style="min-height:70px"></textarea>
@@ -2520,6 +2683,7 @@ function dTaskRow(t,right,rcls){const r=el("div","drow"+(dash.sel===t.id?" sel":
   if(p){const g=el("span","tag"); const d=el("span","dot"); d.style.background=p.color; g.append(d,document.createTextNode(p.name)); m.append(g);}
   if(t.source==="email"){const g=el("span","tag",ICON.mail.replace("<svg ",'<svg width="11" height="11" ')); g.append(document.createTextNode("Email")); m.append(g);}
   if(t.repeat){const g=el("span","tag rep",ICON.repeat.replace("<svg ",'<svg width="11" height="11" ')); g.append(document.createTextNode(repLabel(t.repeat))); m.append(g);}
+  if(t.calendar&&t.calendar.entry_id){const g=el("span","tag oncal"); g.textContent="On calendar · "+hm12(new Date(t.calendar.start)); m.append(g);}
   tx.append(m); r.append(ck,tx);
   if(!t.done){const fb=el("button","ibtn dfocus",focus&&focus.task_id===t.id?ICON.pause:ICON.timer); fb.type="button"; fb.title="Focus timer on this task (F)"; fb.onclick=e=>{e.stopPropagation(); startFocus(t);}; r.append(fb);}
   if(right){const rr=el("div","dr"+(rcls?" "+rcls:"")); rr.textContent=right; r.append(rr);}
@@ -2563,6 +2727,8 @@ function renderDash(){
     const d=el("div","stat"); d.style.setProperty("--c",c); d.append(el("div","n",String(n)),el("div","l",l)); d.querySelector(".n").style.color=c; d.onclick=fn; s.append(d);}
   w.append(s);
   const g=el("div","dgrid"); w.append(g);
+  // 0) today's meetings (Outlook calendar; hidden when Outlook isn't available)
+  const cc=calCard(); if(cc)g.append(cc);
   // 1) needs attention
   const rank=t=>RANK[t.priority]??2;
   const att=dCard("alarm","var(--urgent)","Needs attention",od.length+dt.length,["Today",()=>go("today"),"G then T"]);
@@ -2654,18 +2820,170 @@ function openMeetModal(mt){
   const cl=el("button","ibtn",ICON.x); cl.title="Close (Esc)"; cl.onclick=closeModal; m.querySelector(".mh").append(cl);
   const cp=el("button","btn ghost sm","Copy notes"); cp.type="button"; cp.onclick=()=>navigator.clipboard.writeText(mt.title+"\n\n"+mt.summary+"\n\n"+[...body.querySelectorAll("h4,li")].map(e=>e.tagName==="H4"?"\n"+e.textContent:"- "+e.textContent).join("\n")).then(()=>toast("Copied"),()=>toast("Couldn't copy"));
   m.querySelector(".mrow").append(cp);}
-function dashRefresh(){refreshEmail(true); loadMeetings(true); loadRem(true); dash.briefKey=""; setTimeout(()=>loadBrief(false),1200); toast("Refreshing\u2026");}
-function dashOpen(){loadMeetings(false); loadRem(false); loadBrief(false);}
+function dashRefresh(){refreshEmail(true); loadMeetings(true); if(calCfg().enabled!==false)loadCal(true); loadRem(true); dash.briefKey=""; setTimeout(()=>loadBrief(false),1200); toast("Refreshing\u2026");}
+function dashOpen(){loadCal(false); loadMeetings(false); loadRem(false); loadBrief(false);}
 function dashKey(e,k){
   if(k==="b"||k==="B"){e.preventDefault(); if(aiOn()&&aiCfg().provider==="openai_compatible")loadBrief(true); else toast("Turn on AI with a model in Reminders & settings to use the AI brief"); return;}
   if(k==="r"||k==="R"){e.preventDefault(); dashRefresh(); return;}
-  const rows=[...document.querySelectorAll("#dashView .drow")]; if(!rows.length)return;
+  if(k==="m"||k==="M"){e.preventDefault(); if(calCfg().enabled!==false)calRefresh(); calFocusCard(); return;}
+  const rows=[...document.querySelectorAll("#dashView .drow, #dashView .dcal")]; if(!rows.length)return;
   if(k==="j"||k==="ArrowDown"||k==="k"||k==="ArrowUp"){e.preventDefault(); const d=(k==="j"||k==="ArrowDown")?1:-1;
     let i=rows.findIndex(r=>r.classList.contains("sel")); i=i<0?(d>0?0:rows.length-1):Math.max(0,Math.min(rows.length-1,i+d));
-    rows.forEach(r=>r.classList.remove("sel")); rows[i].classList.add("sel"); dash.sel=rows[i].dataset.id; rows[i].scrollIntoView({block:"nearest",behavior:"smooth"}); return;}
+    rows.forEach(r=>r.classList.remove("sel")); rows[i].classList.add("sel"); if(rows[i].dataset.mid){cal.sel=rows[i].dataset.mid; dash.sel=null;} else {dash.sel=rows[i].dataset.id; cal.sel=null;} rows[i].scrollIntoView({block:"nearest",behavior:"smooth"}); return;}
+  const mrow=document.querySelector("#dashView .dcal.sel"), mt=mrow&&((cal.st||{}).items||[]).find(x=>x.id===mrow.dataset.mid);
+  if(mt){if(k==="Enter"||k==="o"){e.preventDefault(); if(mt.join_url)calJoin(mt); else toast("This meeting has no online join link"); return;}
+    if(k==="a"||k==="A"){e.preventDefault(); calToTask(mt); return;} return;}
   const row=document.querySelector("#dashView .drow.sel"), t=row&&data.tasks.find(x=>x.id===row.dataset.id); if(!t)return;
   if(k==="x"||k===" "){e.preventDefault(); dToggle(t,row); return;}
   if(k==="Enter"||k==="o"){e.preventDefault(); openTask(t); return;}}
+
+/* ---------- v8.1: Outlook calendar (today's meetings, meeting -> task, task -> your calendar) ---------- */
+ICON.calp='<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3.5" y="5" width="17" height="15.5" rx="2.5"/><path d="M8 3v4M16 3v4M3.5 10h17M12 13v5M9.5 15.5h5"/></svg>';
+ICON.calx='<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3.5" y="5" width="17" height="15.5" rx="2.5"/><path d="M8 3v4M16 3v4M3.5 10h17M10 13.5l4 4M14 13.5l-4 4"/></svg>';
+ICON.calw='<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3.5" y="5" width="17" height="15.5" rx="2.5"/><path d="M8 3v4M16 3v4M3.5 10h17"/><path d="M8 14h.01M12 14h.01M16 14h.01M8 17.5h.01M12 17.5h.01"/></svg>';
+ICON.video='<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2.5" y="6" width="13" height="12" rx="2.5"/><path d="M15.5 10.5l6-3.5v10l-6-3.5z"/></svg>';
+ICON.pin='<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 21s-6.5-5.6-6.5-11a6.5 6.5 0 0 1 13 0c0 5.4-6.5 11-6.5 11z"/><circle cx="12" cy="10" r="2.3"/></svg>';
+let cal={st:null,at:0,polls:0,pollT:null,sel:null,busy:false};
+const DEF_CAL={enabled:true,days:1};
+const calCfg=()=>Object.assign({},DEF_CAL,(data.settings&&data.settings.calendar)||{});
+const calOn=()=>!!(cal.st&&cal.st.enabled&&cal.st.available&&cal.st.known);
+const calMaybe=()=>calCfg().enabled!==false&&(calOn()||(!(cal.st&&cal.st.known)&&localStorage.getItem("wtdCalAvail")==="1"));
+async function loadCal(force){
+  if(!force&&cal.st&&Date.now()-cal.at<60000&&!cal.st.running)return;
+  cal.at=Date.now();
+  try{cal.st=force?await (await fetch("/api/calendar/refresh",{method:"POST",headers:{"X-WorkTodo":"1","Content-Type":"application/json"},body:"{}"})).json():await (await fetch("/api/calendar",{cache:"no-store"})).json();}
+  catch(e){cal.st=cal.st||{enabled:false,available:false,known:false,items:[]};}
+  if(cal.st&&cal.st.known)localStorage.setItem("wtdCalAvail",cal.st.available&&cal.st.enabled?"1":"0");
+  clearTimeout(cal.pollT);
+  if(cal.st&&cal.st.running&&cal.polls<20){cal.polls++; cal.pollT=setTimeout(()=>loadCal(false),1500);} else cal.polls=0;
+  if($("#modalBack").hidden){if(view==="dash")renderDash(); else if(view==="tasks")renderList();}}
+function calPost(path,body){return fetch("/api/calendar/"+path,{method:"POST",headers:{"X-WorkTodo":"1","Content-Type":"application/json"},body:JSON.stringify(body||{})})
+  .then(async r=>{let j={}; try{j=await r.json();}catch(e){} if(!r.ok)throw new Error(j.error||("HTTP "+r.status)); if(r.headers.get("X-Rev"))lastRev=r.headers.get("X-Rev"); return j;});}
+const calD=s=>new Date(s);
+const hm12=d=>d.toLocaleTimeString(undefined,{hour:"numeric",minute:"2-digit"});
+function calRange(m){if(m.all_day)return ["All day",""]; const a=calD(m.start), b=calD(m.end); const mins=Math.round((b-a)/60000);
+  return [hm12(a), "\u2013 "+hm12(b)+(mins>0&&mins<1440?" \u00b7 "+(mins<60?mins+" min":(mins/60).toFixed(mins%60?1:0).replace(".0","")+" h"):"")];}
+function calWhen(m){const now=Date.now(), a=+calD(m.start), b=+calD(m.end), today=(m.start||"").slice(0,10)===todayStr();
+  if(m.all_day)return {cls:today?"":"",badge:""};
+  if(now>=a&&now<b)return {cls:"now",badge:"Now",bcls:"now"};
+  if(now>=b)return {cls:today?"past":"",badge:today?"Ended":"",bcls:"done"};
+  const mins=Math.round((a-now)/60000); if(mins<=60)return {cls:"soon",badge:mins<=1?"Starting":"in "+mins+" min",bcls:""};
+  return {cls:"",badge:""};}
+function calRow(m){const w=calWhen(m); const r=el("div","dcal"+(w.cls?" "+w.cls:"")+(cal.sel===m.id?" sel":"")); r.dataset.mid=m.id; r.tabIndex=-1;
+  r.style.setProperty("--cc",m.provider==="teams"?"#7b83eb":m.provider==="zoom"?"#2d8cff":m.provider==="meet"?"#34a853":m.provider==="webex"?"#00bceb":"var(--accent2)");
+  const [t1,t2]=calRange(m); const tm=el("div","ctime"); tm.textContent=t1; if(t2){const s=el("small"); s.textContent=t2; tm.append(s);}
+  const body=el("div","cbody"); const tt=el("div","ctt"); tt.textContent=m.subject; tt.title=m.subject+(m.organizer?"\nOrganizer: "+m.organizer:""); body.append(tt);
+  const mm=el("div","cm");
+  if(w.badge){const b=el("span","cbadge"+(w.bcls?" "+w.bcls:"")); b.textContent=w.badge; mm.append(b);}
+  if(m.provider_name){const g=el("span","tag",ICON.video); g.append(document.createTextNode(m.provider_name)); mm.append(g);}
+  const loc=(m.location||"").replace(/https?:\/\/\S+/g,"").replace(/Microsoft Teams Meeting;?/i,"").replace(/^[;,\s]+|[;,\s]+$/g,"");
+  if(loc){const g=el("span","tag",ICON.pin); g.append(document.createTextNode(loc.slice(0,60))); g.title=m.location; mm.append(g);}
+  if(m.tentative){const g=el("span","tag"); g.textContent="Tentative"; mm.append(g);}
+  if(m.recurring){const g=el("span","tag",ICON.repeat.replace("<svg ",'<svg width="11" height="11" ')); g.append(document.createTextNode("Repeats")); mm.append(g);}
+  if(m.from_task){const g=el("span","tag oncal"); g.textContent="From a task"; mm.append(g);}
+  if(mm.childNodes.length)body.append(mm);
+  const acts=el("div","cacts");
+  const ad=el("button","btn ghost sm addt","<span>Add as task</span>"); ad.type="button"; ad.title="Make a prep or follow-up task for this meeting (A)"; ad.onclick=e=>{e.stopPropagation(); calToTask(m);}; acts.append(ad);
+  if(m.join_url&&!(w.cls==="past")){const j=el("button","btn sm",ICON.video.replace('stroke="currentColor"','stroke="#fff"')+"<span>Join</span>"); j.type="button"; j.title="Join the "+(m.provider_name||"online")+" meeting (Enter)"; j.onclick=e=>{e.stopPropagation(); calJoin(m);}; acts.append(j);}
+  else if(m.join_url){const j=el("button","btn ghost sm","Rejoin"); j.type="button"; j.title="Open the meeting link (Enter)"; j.onclick=e=>{e.stopPropagation(); calJoin(m);}; acts.append(j);}
+  r.append(tm,el("div","cbar"),body,acts);
+  r.onclick=()=>{cal.sel=m.id; dash.sel=null; document.querySelectorAll("#dashView .drow.sel,#dashView .dcal.sel").forEach(x=>x.classList.remove("sel")); r.classList.add("sel");};
+  r.ondblclick=e=>{if(!e.target.closest("button")&&m.join_url)calJoin(m);};
+  return r;}
+function calCard(){if(!calMaybe())return null; const st=cal.st||{}, items=st.items||[], td=todayStr();
+  const d0=+new Date(td+"T00:00"), todays=items.filter(m=>m.start.slice(0,10)<=td&&+calD(m.end)>d0);
+  const later=items.filter(m=>m.start.slice(0,10)>td);
+  const live=todays.filter(m=>!m.all_day&&Date.now()<+calD(m.end)).length;
+  const c=dCard("calw","var(--accent2)","Today's meetings",todays.length||null,null,"calcard wide"); c.id="calCard";
+  const rf=el("button","mlink",ICON.refresh+"<span>"+(st.running?"Checking\u2026":"Refresh")+"</span>"); rf.type="button"; rf.title="Refresh meetings (M)"; rf.onclick=()=>calRefresh(); c.querySelector(".dh").append(rf); rf.style.marginLeft="auto";
+  const s0=st.state||"never";
+  if(!st.known){c.append(el("div","shimmer"),el("div","shimmer")); c.querySelectorAll(".shimmer")[1].style.width="70%"; return c;}
+  if(s0==="busy"||s0==="timeout"||s0==="error"){const n=el("div","calnote",ICON.alarm); n.append(document.createTextNode(s0==="error"?"Couldn't read your calendar"+(items.length?". Showing the last list.":".")+" Press Refresh to try again.":"Outlook is busy or took too long"+(items.length?". Showing the last list.":".")+" If classic Outlook is showing a prompt, answer it, then Refresh.")); c.append(n);}
+  if(!todays.length&&(s0==="ok"||items.length))c.append(dEmpty(later.length?"No meetings today. Enjoy the focus time.":"No meetings today. A clear calendar for deep work."));
+  for(const m of todays)c.append(calRow(m));
+  if(later.length){let last=""; for(const m of later.slice(0,8)){const d=m.start.slice(0,10); if(d!==last){c.append(el("div","dsub",relDay(d))); last=d;} c.append(calRow(m));}
+    if(later.length>8){const x=el("div","dsub"); x.textContent="+ "+(later.length-8)+" more"; c.append(x);}}
+  const f=el("div","dfoot"); const info=el("span"); const ck=(st.status||{}).checked;
+  info.textContent=(live?live+" still to go today \u00b7 ":"")+"From Outlook"+(ck?" \u00b7 checked "+hm12(new Date(ck)):"")+" \u00b7 read-only"; f.append(info);
+  const sb=el("button","mlink","Settings"); sb.type="button"; sb.style.marginLeft="auto"; sb.onclick=()=>openSettings("calendar"); f.append(sb); c.append(f);
+  return c;}
+function calRefresh(){loadCal(true); toast("Checking your calendar\u2026");}
+async function calJoin(m){toast("Opening "+(m.provider_name||"the meeting")+"\u2026"); try{await calPost("join",{id:m.id});}catch(e){toast(e.message);}}
+function calFocusCard(){if(view!=="dash")go("dash"); setTimeout(()=>{const c=$("#calCard"); if(!c){toast(calCfg().enabled===false?"The Outlook calendar is off. Turn it on in Settings.":"Outlook calendar isn't available on this PC");return;}
+  c.scrollIntoView({block:"nearest",behavior:"smooth"}); const rows=[...c.querySelectorAll(".dcal")]; const pick=rows.find(r=>!r.classList.contains("past"))||rows[0];
+  if(pick){document.querySelectorAll("#dashView .drow.sel,#dashView .dcal.sel").forEach(x=>x.classList.remove("sel")); pick.classList.add("sel"); cal.sel=pick.dataset.mid; dash.sel=null;}},80);}
+function calToTask(m){const past=Date.now()>=+calD(m.start); let kind=past?"follow":"prep";
+  const s=calD(m.start); let tm=""; if(kind==="prep"&&!m.all_day&&m.start.slice(0,10)===todayStr()){const d=new Date(+s-15*60000); if(+d>Date.now())tm=pad2(d.getHours())+":"+pad2(d.getMinutes());}
+  const title=()=>(kind==="prep"?"Prep for: ":"Follow up on: ")+m.subject+(m.all_day?"":" ("+hm12(s)+")");
+  const task={title:title(),project_id:aiProjectHint(),priority:"normal",due:todayStr(),due_time:tm,project_matched:true};
+  openTaskConfirm(task,"","",{icon:ICON.calw,heading:"Add a task for this meeting?",sub:"Meeting "+(m.all_day?"all day":hm12(s)+"\u2013"+hm12(calD(m.end)))+" \u00b7 \u201c"+m.subject.slice(0,120)+"\u201d",
+    add:(action,ttl)=>calTaskAdd(m,action,ttl)});
+  const mdl=$("#modal"), lbl=mdl.querySelector(".cflbl"); if(!lbl)return;
+  const seg=el("div","seg"); seg.style.cssText="margin:0 0 10px;width:max-content";
+  const draw=()=>{seg.innerHTML=""; for(const [k,l] of [["prep","Prep"],["follow","Follow-up"]]){const b=el("button",kind===k?"on":""); b.type="button"; b.textContent=l; b.onclick=()=>{const ti=mdl.querySelector("#cfTitle"), old=title(); kind=k; if(ti&&(ti.value===old||!ti.value.trim()))ti.value=title(); draw();}; seg.append(b);}};
+  draw(); lbl.before(seg);}
+async function calTaskAdd(m,action,title){
+  try{await saveNow(); const j=await calPost("task",{meeting_id:m.id,action}); data=normData(j.data); render();
+    snack("Added: "+title.split("\n")[0].slice(0,50),()=>{data.tasks=data.tasks.filter(t=>t.id!==j.task_id); commit();}); return true;}
+  catch(e){toast(e.message); return false;}}
+function calTag(t){const c=t.calendar; if(!c||!c.entry_id)return null; const d=calD(c.start);
+  const g=el("span","tag oncal",ICON.calw.replace("<svg ",'<svg width="12" height="12" ')); g.append(document.createTextNode("On calendar \u00b7 "+(isNaN(d)?"":(c.start.slice(0,10)===todayStr()?"":d.toLocaleDateString(undefined,{weekday:"short",month:"short",day:"numeric"})+" ")+hm12(d))));
+  g.title="On your Outlook calendar (only you). Click to remove it (C)"; g.onclick=e=>{e.stopPropagation(); openCalRemove(t);}; return g;}
+function nextHalfHour(){const d=new Date(Date.now()+15*60000); d.setMinutes(d.getMinutes()<30?30:60,0,0); return d;}
+function openCalAdd(t){if(!calOn()){toast(calCfg().enabled===false?"The Outlook calendar is off. Turn it on in Settings.":"Outlook calendar isn't available on this PC");return;}
+  if(t.calendar&&t.calendar.entry_id){openCalRemove(t);return;}
+  const nh=nextHalfHour(); const dDate=t.due&&t.due>=todayStr()?t.due:todayStr(); const dTime=t.due_time||(dDate===todayStr()?pad2(nh.getHours())+":"+pad2(nh.getMinutes()):"09:00");
+  const m=openModal(`<div class="mh"><div class="logo">${ICON.calp.replace('stroke="currentColor"','stroke="#fff"')}</div><h2>Add to calendar</h2></div>
+    <div class="cfsub"></div><div id="calStep"></div>`,"narrow");
+  const x=el("button","ibtn",ICON.x); x.title="Close (Esc)"; x.onclick=closeModal; m.querySelector(".mh").append(x);
+  m.querySelector(".cfsub").textContent="\u201c"+t.title.split("\n")[0].slice(0,120)+"\u201d \u00b7 a private appointment on your Outlook calendar";
+  let f={date:dDate,time:dTime,len:30,rem:15}; const box=m.querySelector("#calStep");
+  const step1=()=>{box.innerHTML=`<div class="cfgrid"><label><span class="cflbl">Date</span><input type="date" class="field" id="caDate"></label>
+      <label><span class="cflbl">Start time</span><input type="time" class="field" id="caTime" step="300"></label>
+      <label><span class="cflbl">Length</span><select class="field" id="caLen">${[15,30,45,60,90,120,180].map(n=>`<option value="${n}">${n<60?n+" minutes":(n/60)+" hour"+(n===60?"":"s")}</option>`).join("")}</select></label>
+      <label><span class="cflbl">Reminder</span><select class="field" id="caRem">${[[-1,"No reminder"],[0,"At start time"],[5,"5 minutes before"],[10,"10 minutes before"],[15,"15 minutes before"],[30,"30 minutes before"],[60,"1 hour before"]].map(([v,l])=>`<option value="${v}">${l}</option>`).join("")}</select></label></div>
+      <div class="mfoot"><span>Only you. No invitations are sent. <kbd>Enter</kbd> next \u00b7 <kbd>Esc</kbd> cancels</span><span style="margin-left:auto;display:flex;gap:8px"><button type="button" class="btn ghost" id="caNo">Cancel</button><button type="button" class="btn" id="caNext">Review</button></span></div>`;
+    box.querySelector("#caDate").value=f.date; box.querySelector("#caTime").value=f.time; box.querySelector("#caLen").value=String(f.len); box.querySelector("#caRem").value=String(f.rem);
+    box.querySelector("#caNo").onclick=closeModal; box.querySelector("#caNext").onclick=next; setTimeout(()=>box.querySelector("#caTime").focus(),30);
+    modalKeys=(e,k)=>{if(k==="Enter"){e.preventDefault(); next(); return true;}};};
+  const next=()=>{const dv=box.querySelector("#caDate").value, tv=box.querySelector("#caTime").value; if(!dv){box.querySelector("#caDate").focus();return;} if(!tv){box.querySelector("#caTime").focus();return;}
+    f={date:dv,time:tv,len:+box.querySelector("#caLen").value,rem:+box.querySelector("#caRem").value}; step2();};
+  const step2=()=>{const a=new Date(f.date+"T"+f.time), b=new Date(+a+f.len*60000); const past=+a<Date.now();
+    box.innerHTML=`<div class="calsum"><b></b><div id="caWhen"></div><small>Saved to your own Outlook calendar as busy time. It has no attendees, so no invitation goes to anyone. You can remove it from this task later.</small></div>
+      ${past?'<div class="aistat" style="margin:0 0 10px">That time has already passed today.</div>':""}
+      <div class="mfoot"><span><kbd>Enter</kbd> adds \u00b7 <kbd>Backspace</kbd> back</span><span style="margin-left:auto;display:flex;gap:8px"><button type="button" class="btn ghost" id="caBack">Back</button><button type="button" class="btn" id="caYes">${ICON.calp.replace('stroke="currentColor"','stroke="#fff"').replace("<svg ",'<svg width="15" height="15" style="vertical-align:-3px;margin-right:6px" ')}Add to calendar</button></span></div>`;
+    box.querySelector("b").textContent=t.title.split("\n")[0].slice(0,200);
+    box.querySelector("#caWhen").textContent=a.toLocaleDateString(undefined,{weekday:"long",month:"long",day:"numeric"})+" \u00b7 "+hm12(a)+"\u2013"+hm12(b)+" \u00b7 "+(f.rem<0?"no reminder":f.rem===0?"reminder at the start":"reminder "+(f.rem===60?"1 hour":f.rem+" min")+" before");
+    const yes=box.querySelector("#caYes"); box.querySelector("#caBack").onclick=step1; yes.onclick=go2; setTimeout(()=>yes.focus(),30);
+    modalKeys=(e,k)=>{if(k==="Enter"){e.preventDefault(); go2(); return true;} if(k==="Backspace"){e.preventDefault(); step1(); return true;}};};
+  const go2=async()=>{if(cal.busy)return; cal.busy=true; const yes=box.querySelector("#caYes"); if(yes){yes.disabled=true; yes.lastChild.textContent="Adding\u2026";}
+    try{await saveNow(); const j=await calPost("add",{task_id:t.id,start:f.date+"T"+f.time,minutes:f.len,reminder:f.rem,confirm:true}); data=normData(j.data); closeModal(); toast("Added to your Outlook calendar"); loadCal(false);}
+    catch(e){toast(e.message); if(yes){yes.disabled=false; yes.lastChild.textContent="Add to calendar";}}
+    finally{cal.busy=false;}};
+  step1();}
+function openCalRemove(t){const c=t.calendar||{}; const d=calD(c.start);
+  const m=openModal(`<div class="mh"><div class="logo">${ICON.calx.replace('stroke="currentColor"','stroke="#fff"')}</div><h2>Remove from calendar?</h2></div>
+    <div class="calsum"><b></b><div id="crWhen"></div><small>This deletes only the appointment Work To-Do added for this task. Your other meetings are never touched. The task stays.</small></div>
+    <div class="mfoot"><span><kbd>Enter</kbd> removes \u00b7 <kbd>Esc</kbd> keeps it</span><span style="margin-left:auto;display:flex;gap:8px"><button type="button" class="btn ghost" id="crNo">Keep it</button><button type="button" class="btn" id="crYes">Remove from calendar</button></span></div>`,"narrow");
+  m.querySelector("b").textContent=t.title.split("\n")[0].slice(0,200);
+  m.querySelector("#crWhen").textContent=isNaN(d)?"":d.toLocaleDateString(undefined,{weekday:"long",month:"long",day:"numeric"})+" \u00b7 "+hm12(d)+(c.end?"\u2013"+hm12(calD(c.end)):"");
+  const yes=m.querySelector("#crYes"); m.querySelector("#crNo").onclick=closeModal;
+  const go2=async()=>{if(cal.busy)return; cal.busy=true; yes.disabled=true; yes.textContent="Removing\u2026";
+    try{await saveNow(); const j=await calPost("remove",{task_id:t.id,confirm:true}); data=normData(j.data); closeModal();
+      toast(j.result==="deleted"?"Removed from your calendar":j.result==="gone"?"It was already gone from your calendar":"Unlinked. That calendar item wasn't one Work To-Do made, so it was left alone."); loadCal(false);}
+    catch(e){toast(e.message); yes.disabled=false; yes.textContent="Remove from calendar";}
+    finally{cal.busy=false;}};
+  yes.onclick=go2; setTimeout(()=>yes.focus(),30); modalKeys=(e,k)=>{if(k==="Enter"){e.preventDefault(); go2(); return true;}};}
+function calSettingsHtml(){const c=calCfg(), st=cal.st||{}, s0=c.enabled===false?"off":st.state||"never";
+  const pill={ok:["Connected","ok"],ready:["Connected","ok"],no_profile:["Not signed in","bad"],not_installed:["Not available","bad"],not_windows:["Not available","bad"],busy:["Busy",""],timeout:["Busy",""],error:["Problem","bad"],off:["Off",""],never:["Not checked",""]}[s0]||["\u2026",""];
+  const unav=st.known&&!st.available&&c.enabled!==false;
+  return `<div class="ssec" id="sCalSec">${ICON.calw}<span>Outlook calendar</span><span class="pill ${pill[1]}">${pill[0]}</span></div>
+  <div class="srow"><div class="st"><b>Show my meetings</b><small>Today's meetings on the dashboard with a Join button, read from classic Outlook on this PC (the new Outlook shares the same calendar). Also lets you put a task on your calendar. Nothing is sent anywhere and no invitations ever go out.</small></div><div class="toggle${c.enabled!==false?" on":""}" id="sCalOn"><div class="sw"></div></div></div>
+  <div class="srow"><div class="st"><b>Days to show</b><small>Today only, or today plus the next few days underneath.</small></div><select class="field" id="sCalDays">${[[1,"Today only"],[3,"Today + 2 days"],[5,"Today + 4 days"],[7,"The next 7 days"]].map(([n,l])=>`<option value="${n}"${+c.days===n?" selected":""}>${l}</option>`).join("")}</select></div>
+  ${unav?`<div class="srow"><div class="st"><small>${st.state==="no_profile"?"Classic Outlook is installed but not signed in, so the meetings card is hidden. Sign in to classic Outlook once (Email \u2192 Set up classic Outlook), then come back.":"Classic Outlook isn't available on this PC, so the meetings card is hidden. Everything else works as usual."}</small></div></div>`:""}`;}
+function wireCalSettings(m){const put=(patch)=>{data.settings=Object.assign(settings(),{calendar:Object.assign(calCfg(),patch)}); saveNow().then(()=>loadCal(true),()=>toast("Couldn't save"));};
+  m.querySelector("#sCalOn").onclick=e=>{const on=calCfg().enabled===false; e.currentTarget.classList.toggle("on",on); put({enabled:on}); toast(on?"Outlook calendar on":"Outlook calendar off");};
+  m.querySelector("#sCalDays").onchange=e=>put({days:+e.target.value});}
 
 /* ---------- v8: profile, themes, setup wizard, checklist, recurring, focus timer, weekly review, backup, tour, updates ---------- */
 const APP_VERSION="__WTD_VERSION__";
@@ -3047,6 +3365,7 @@ document.addEventListener("keydown",e=>{
     if(e.shiftKey&&lk==="u"){e.preventDefault(); if(upd&&upd.available&&upd.can_apply)applyUpdate(); else checkUpdates(); return;}
     return;}
   if(typing||e.altKey||ctrl)return;
+  if(gPending&&Date.now()-gPending<1500&&k.toLowerCase()==="m"){gPending=0; e.preventDefault(); calFocusCard(); return;}
   if(gPending&&Date.now()-gPending<1500){gPending=0; const dest={a:"all",t:"today",u:"upcoming",o:"overdue",n:"notes",i:"ai",e:"email",d:"dash",w:"review"}[k.toLowerCase()]; if(dest){e.preventDefault();go(dest);} return;}
   gPending=0;
   switch(k){
@@ -3077,6 +3396,7 @@ document.addEventListener("keydown",e=>{
   if(k==="p"){t.priority=PRI[(PRI.indexOf(t.priority)+2)%3]; commit(); toast("Priority: "+t.priority); return;}
   if(k==="y"){e.preventDefault(); openRepeat(t); return;}
   if(k==="t"){t.due=todayStr(); commit(); toast("Due today"); return;}
+  if(k==="c"||k==="C"){e.preventDefault(); if(t.calendar&&t.calendar.entry_id)openCalRemove(t); else openCalAdd(t); return;}
   if(k==="d"){const di=card.querySelector('.due:not(.time) input'); try{di.showPicker();}catch(_){di.focus();} return;}
   if(k==="Delete"||k==="Backspace"){e.preventDefault(); const cards=[...document.querySelectorAll("#list .task")]; const i=cards.indexOf(card);
     const next=cards[i+1]||cards[i-1]; deleteTask(t); if(next&&next.dataset.id!==t.id){selTask=next.dataset.id; render();} return;}
@@ -3088,9 +3408,10 @@ document.addEventListener("keydown",e=>{
   applyTheme(themeNow().theme,themeNow().accent);
   applyHash(); render(); if(JSON.stringify(data)!==before)save(); if(view==="tasks"&&$("#modalBack").hidden)$("#tTitle").focus();
   const ready=prof().setup_done;
-  wireEmailDrop(); if(ready&&emCfg().auto)refreshEmail(false); else loadInbox(); if(view==="dash")dashOpen(); loadUpdate(); renderFocus(); pollRev();
+  wireEmailDrop(); if(ready&&emCfg().auto)refreshEmail(false); else loadInbox(); if(view==="dash")dashOpen(); else if(ready&&calCfg().enabled!==false)loadCal(false); loadUpdate(); renderFocus(); pollRev();
   if(!ready)openWizard(); else if(!onb().tour_seen&&$("#modalBack").hidden)setTimeout(startTour,500);})();
 setInterval(()=>{if(emCfg().auto&&prof().setup_done)refreshEmail(false);},600000);
+setInterval(()=>{if(calCfg().enabled!==false&&prof().setup_done&&document.visibilityState==="visible")loadCal(false);},300000);
 setInterval(()=>{if(!isTyping(document.activeElement)&&$("#modalBack").hidden&&!document.querySelector(".task.leaving"))render();},60000);
 setInterval(()=>{fetch("/api/ping").catch(()=>{}); pollRev();},5000);
 </script>
