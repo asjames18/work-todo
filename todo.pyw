@@ -42,6 +42,11 @@ try:
 except Exception as _e:  # the app still works without the AI module
     todo_ai = None
 try:
+    import wtd_outlook
+except Exception:
+    class wtd_outlook:   # the app still works without the keep-Outlook-running helper
+        set_enabled = staticmethod(lambda on: None)
+try:
     import todo_email
 except Exception as _e:  # ...and without the email module
     todo_email = None
@@ -731,7 +736,9 @@ def transcribe_clip(handler, data):
 
 # ---------------------------------------------------------------- email (read-only Outlook + drag/paste)
 def _email_cfg(data=None):
-    return todo_email.email_settings(data if data is not None else load_data())
+    cfg = todo_email.email_settings(data if data is not None else load_data())
+    wtd_outlook.set_enabled(cfg["keep_classic"])   # one switch (settings.email.keep_classic) for mail and calendar reads
+    return cfg
 
 
 def email_inbox():
@@ -2012,7 +2019,7 @@ function scopeTasks(){const td=todayStr();
   return data.tasks.filter(t=>t.project_id===current);}
 function go(k){if(k==="notes"||k==="ai"||k==="email"||k==="dash"||k==="review"){view=k;}else{view="tasks";current=k;} selTask=null; render(); $(".main").scrollTo({top:0});
   if(k==="ai"&&aiOn()&&aiCfg().provider==="rules"&&ai.recs)loadRecs(true);
-  if(k==="email"){if(emCfg().auto&&Date.now()-em.lastAuto>600000)refreshEmail(false); else loadInbox();}
+  if(k==="email"){if(emCfg().auto&&Date.now()-em.lastAuto>180000)refreshEmail(false); else loadInbox();}
   if(k==="dash")dashOpen();
   if(k==="today"||k==="upcoming"){if(calCfg().enabled!==false)loadCal(false);}
   if(k==="review"){loadRecap(false); if(calCfg().enabled!==false){loadCal(false); loadReviewCal();}}}
@@ -2642,7 +2649,7 @@ function renderEmail(){
     const n=k==="all"?emItems().length:emCount(k); const b=el("button","chip"+(em.filter===k?" on":"")); b.type="button"; b.append(document.createTextNode(l),el("span","count",String(n))); b.onclick=()=>{em.filter=k; em.sel=null; renderEmail();}; chips.append(b);}
   const right=el("div","chips"); const s=ib.status||{};
   const info=el("span","hint"); info.textContent=ib.running?"Checking Outlook…":s.checked?("Checked "+emWhen(s.checked)+(st==="ok"?" · "+(s.scanned||0)+" scanned":"")):(st==="no_profile"?"Waiting for classic Outlook sign-in":"");
-  const rf=el("button","btn ghost sm ibtxt",ICON.refresh+"<span>"+(ib.running?"Refreshing…":"Refresh")+"</span>"); rf.type="button"; rf.disabled=!!ib.running; rf.title="Refresh (R) · also every 10 minutes while this window is open"; rf.onclick=()=>refreshEmail(true);
+  const rf=el("button","btn ghost sm ibtxt",ICON.refresh+"<span>"+(ib.running?"Refreshing…":"Refresh")+"</span>"); rf.type="button"; rf.disabled=!!ib.running; rf.title="Refresh (R) · also every 5 minutes while this window is open"; rf.onclick=()=>refreshEmail(true);
   right.append(info,rf); bar.append(chips,right); w.append(bar);
   const list=el("div","list"); const vis=emVisible();
   if(!vis.length){
@@ -3553,7 +3560,8 @@ document.addEventListener("keydown",e=>{
   if(view==="review"){loadRecap(false); if(calCfg().enabled!==false)loadReviewCal();}
   loadUpdate(); renderFocus(); pollRev();
   if(!ready)openWizard(); else if(!onb().tour_seen&&$("#modalBack").hidden)setTimeout(startTour,500);})();
-setInterval(()=>{if(emCfg().auto&&prof().setup_done)refreshEmail(false);},600000);
+setInterval(()=>{if(emCfg().auto&&prof().setup_done)refreshEmail(false);},300000);
+document.addEventListener("visibilitychange",()=>{if(document.visibilityState!=="visible")return; if(emCfg().auto&&prof().setup_done&&Date.now()-em.lastAuto>120000)refreshEmail(false); if(calCfg().enabled!==false&&prof().setup_done)loadCal(false);});
 setInterval(()=>{if(calCfg().enabled!==false&&prof().setup_done&&document.visibilityState==="visible")loadCal(false);},300000);
 setInterval(()=>{if(!isTyping(document.activeElement)&&$("#modalBack").hidden&&!document.querySelector(".task.leaving"))render();},60000);
 setInterval(()=>{fetch("/api/ping").catch(()=>{}); pollRev();},5000);

@@ -12,6 +12,7 @@ If classic Outlook isn't installed or signed in, everything reports "unavailable
 """
 import datetime as dt, hashlib, os, re, subprocess, threading, time, urllib.parse
 import json
+import wtd_outlook
 
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
 PS_SCRIPT = os.path.join(APP_DIR, "outlook_calendar.ps1")
@@ -401,6 +402,9 @@ class Calendar:
         return True
 
     def _work(self, start, end):
+        outlook = ""
+        if self.runner is run_ps and not os.environ.get("TODO_CAL_FAKE_PS"):
+            outlook = wtd_outlook.ensure_running()   # classic Outlook only syncs while it runs; start it (minimized) if it was closed
         started = self.clock()
         try:
             try:
@@ -411,6 +415,8 @@ class Calendar:
             status = {"state": st, "checked": dt.datetime.now().replace(microsecond=0).isoformat(), "seconds": round(self.clock() - started, 1)}
             if res.get("error"):
                 status["error"] = str(res["error"])[:200]
+            if outlook:
+                status["outlook"] = outlook
             slot = self._slot(start, end)
             if st == "ok":
                 slot["items"] = parse_meetings(res)

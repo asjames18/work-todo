@@ -225,7 +225,7 @@ def main():
     ws = ver.get("webSocketDebuggerUrl")
     results = {"api": {"available": st.get("available"), "today": [m["subject"] for m in st.get("today_items") or []],
                        "week": [m["subject"] for m in st.get("week_items") or []], "count": len(st.get("items") or [])},
-               "html": {"version": "v8.2.0" in html, "calCard": 'id="calCard"' in html, "sCalSec": 'id="sCalSec"' in html,
+               "html": {"version": "v8.2.1" in html, "calCard": 'id="calCard"' in html, "sCalSec": 'id="sCalSec"' in html,
                         "this_week": "This week" in html, "meetings_week": "Meetings this week" in html}}
     ok = bool(st.get("available") and len(st.get("today_items") or []) >= 3 and len(st.get("week_items") or []) >= 4 and results["html"]["version"])
     try:

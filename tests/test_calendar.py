@@ -427,7 +427,7 @@ class Http(unittest.TestCase):
             html = resp.read().decode()
         self.assertIn("Today's meetings", html)
         self.assertIn('id="sCalSec"', html)
-        self.assertIn("v8.2.0", html)
+        self.assertIn("v8.2.1", html)
 
     def test_join_unknown_meeting(self):
         code, j = self.req("/api/calendar/join", {"id": "nope"})

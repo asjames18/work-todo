@@ -7,6 +7,7 @@
 - Turning an email into a suggested task with the existing parser in todo_ai.py.
 Only headers and a ~300 character preview are kept (email-cache.json). Nothing here writes logs.
 """
+import wtd_outlook
 import datetime as dt, email, email.policy, email.utils, hashlib, html, html.parser, json, os, re, struct, subprocess, tempfile, threading, time
 
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -20,7 +21,7 @@ PS_SCRIPT = os.path.join(APP_DIR, "outlook_mail.ps1")
 NO_WINDOW_FLAG = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 PREVIEW = 300
 COM_TIMEOUT = int(os.environ.get("TODO_EMAIL_TIMEOUT", "30"))
-DEFAULT_EMAIL = {"auto": True, "name": "", "address": "", "aliases": "", "days": 7, "max": 50}
+DEFAULT_EMAIL = {"auto": True, "keep_classic": True, "name": "", "address": "", "aliases": "", "days": 7, "max": 50}
 STATE_CAP = 3000
 
 
@@ -36,6 +37,7 @@ def email_settings(data):
             if k in raw:
                 s[k] = raw[k]
     s["auto"] = s["auto"] is not False
+    s["keep_classic"] = s["keep_classic"] is not False
     for k in ("name", "address", "aliases"):
         s[k] = str(s[k] or "")[:300]
     try:
@@ -469,6 +471,10 @@ def save_cache(c):
 
 def fetch_inbox(settings, runner=None):
     """Read the Inbox through classic Outlook and return a new cache dict (does not save)."""
+    outlook = ""
+    if runner is None and not os.environ.get("TODO_EMAIL_FAKE_PS"):
+        wtd_outlook.set_enabled(settings.get("keep_classic", True))
+        outlook = wtd_outlook.ensure_running()   # classic Outlook only syncs while it runs; start it (minimized) if it was closed
     runner = runner or run_outlook
     started = time.time()
     res = runner("fetch", WTD_DAYS=settings["days"], WTD_SCAN=max(150, settings["max"] * 6))   # env names the script reads
@@ -478,6 +484,8 @@ def fetch_inbox(settings, runner=None):
     for k in ("error", "profiles", "running", "new_outlook_running", "exe"):
         if k in res:
             status[k] = res[k]
+    if outlook:
+        status["outlook"] = outlook   # running / started / failed / off / unavailable
     if status["state"] != "ok":
         old["status"] = status  # keep the last good list on screen
         return old

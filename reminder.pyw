@@ -361,6 +361,32 @@ class Handler(BaseHTTPRequestHandler):
         self._send(404)
 
 
+KEEP_OUTLOOK_FIRST = 45     # seconds after the helper starts (let Windows finish logging in first)
+KEEP_OUTLOOK_EVERY = 1800   # then check every 30 minutes
+
+
+def keep_outlook_loop():
+    """Classic Outlook only syncs mail and meetings while it's running. If email is on and Outlook is closed, start it
+    minimized so Work To-Do (and the calendar) never read a stale copy. Off with settings.email.keep_classic = false."""
+    try:
+        import wtd_outlook
+    except Exception as e:
+        log(f"keep-outlook unavailable: {e!r}")
+        return
+    time.sleep(KEEP_OUTLOOK_FIRST)
+    while True:
+        try:
+            d = read_data() or {}
+            em = ((d.get("settings") or {}).get("email")) or {}
+            if isinstance(em, dict) and em.get("auto") is not False and em.get("keep_classic") is not False:
+                r = wtd_outlook.ensure_running(grace=0, enabled=True)
+                if r in ("started", "failed"):
+                    log(f"classic Outlook was not running: {r}")
+        except Exception as e:
+            log(f"keep-outlook error: {e!r}")
+        time.sleep(KEEP_OUTLOOK_EVERY)
+
+
 def main():
     if "--test" in sys.argv:
         ok = show_toast("Test reminder from Work To-Do",
@@ -373,6 +399,7 @@ def main():
         return  # already running
     threading.Thread(target=server.serve_forever, daemon=True).start()
     threading.Thread(target=hotkey_loop, daemon=True).start()
+    threading.Thread(target=keep_outlook_loop, daemon=True).start()
     log(f"started (pid {os.getpid()})")
     while True:
         try:
