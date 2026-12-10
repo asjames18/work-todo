@@ -96,7 +96,10 @@ if (-not (Test-Path -LiteralPath $PyW)) { $PyW = $PyExe }
 # ---- 3. stop a running copy (upgrade) and copy the app (code only; data\ is never touched) ----
 Stop-AppProcesses $AppDir
 New-Item -ItemType Directory -Force -Path $AppDir, $DataDir | Out-Null
+# Drop every cached bytecode folder first, so the new code is always what runs (never an old __pycache__\*.pyc).
+Get-ChildItem -LiteralPath $AppDir -Recurse -Directory -Force -Filter "__pycache__" -ErrorAction SilentlyContinue | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
 Copy-Item -Path (Join-Path $Src "*") -Destination $AppDir -Recurse -Force
+Get-ChildItem -LiteralPath $AppDir -Recurse -Directory -Force -Filter "__pycache__" -ErrorAction SilentlyContinue | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
 foreach ($f in @("Uninstall-WorkToDo.ps1", "SetupCommon.ps1")) { Copy-Item -LiteralPath (Join-Path $Here $f) -Destination (Join-Path $InstallRoot $f) -Force }
 Get-ChildItem -LiteralPath $InstallRoot -Recurse -File -ErrorAction SilentlyContinue | Where-Object { $_.FullName -notlike "$DataDir*" -and $_.FullName -notlike "$VoiceDir*" } | Unblock-File -ErrorAction SilentlyContinue
 Say "  App copied to $AppDir" Green

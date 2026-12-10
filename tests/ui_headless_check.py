@@ -21,7 +21,8 @@ def sample():
          "due_time": "16:00", "done": False, "created": today + "T08:00:00", "completed": "",
          "calendar": {"entry_id": "AB" * 20, "start": today + "T16:00:00", "end": today + "T16:30:00", "minutes": 30}},
         {"id": "b" * 32, "project_id": "p1", "title": "Call the vendor about the invoice", "priority": "urgent", "due": yest,
-         "due_time": "15:00", "done": False, "created": yest + "T08:00:00", "completed": ""},
+         "due_time": "15:00", "done": False, "created": yest + "T08:00:00", "completed": "", "source": "email", "email_id": "0a1b2c3d4e5f6071",
+         "email_ref": {"entry_id": "00AB" * 12, "subject": "Invoice question", "sender": "Dana Lee", "received": yest + "T09:00:00"}},
         {"id": "c" * 32, "project_id": "p1", "title": "Prep slides for the workshop", "priority": "normal", "due": tm,
          "due_time": "09:30", "done": False, "created": today + "T08:00:00", "completed": ""},
         {"id": "d" * 32, "project_id": "p1", "title": "Send the follow-up notes", "priority": "normal", "due": d2,
@@ -142,7 +143,7 @@ def start_chrome(chrome, dbg, profile, w, h):
     return proc, ver
 
 
-def capture(browser_ws, url, dest, w, h):
+def capture(browser_ws, url, dest, w, h, pre_js=None, post_js=None):
     br = CDP(browser_ws)
     target = br.call("Target.createTarget", url="about:blank")
     tid = target["targetId"]
@@ -184,6 +185,11 @@ def capture(browser_ws, url, dest, w, h):
                 break
         time.sleep(0.15)
     time.sleep(1.6)
+    if pre_js:
+        scall("Runtime.evaluate", expression=pre_js, returnByValue=True)
+        time.sleep(1.0)
+    if post_js:
+        capture.extra = (scall("Runtime.evaluate", expression=post_js, returnByValue=True).get("result") or {}).get("value")
     body = scall("Runtime.evaluate", expression="document.body ? document.body.innerText : ''", returnByValue=True)
     text = ((body.get("result") or {}).get("value")) or ""
     png = scall("Page.captureScreenshot", format="png", fromSurface=True, captureBeyondViewport=False)
@@ -225,18 +231,27 @@ def main():
     ws = ver.get("webSocketDebuggerUrl")
     results = {"api": {"available": st.get("available"), "today": [m["subject"] for m in st.get("today_items") or []],
                        "week": [m["subject"] for m in st.get("week_items") or []], "count": len(st.get("items") or [])},
-               "html": {"version": "v8.2.1" in html, "calCard": 'id="calCard"' in html, "sCalSec": 'id="sCalSec"' in html,
+               "html": {"version": "v8.2.2" in html, "calCard": 'id="calCard"' in html, "sCalSec": 'id="sCalSec"' in html,
                         "this_week": "This week" in html, "meetings_week": "Meetings this week" in html}}
     ok = bool(st.get("available") and len(st.get("today_items") or []) >= 3 and len(st.get("week_items") or []) >= 4 and results["html"]["version"])
     try:
         for view, name, w, h in views:
             dest = os.path.join(out_dir, name)
-            text = capture(ws, f"http://127.0.0.1:{port}/#{view}", dest, w, h)
+            pre = post = None
+            if view == "today":   # press O on an email task: the window must call /api/email/open-task for that task
+                pre = ("window.__calls=[]; const of=window.fetch; window.fetch=(u,o)=>{if(String(u).includes('open-task'))__calls.push(String((o||{}).body)); return of(u,o);};"
+                       " selTask='" + "b" * 32 + "'; render(); document.dispatchEvent(new KeyboardEvent('keydown',{key:'o',bubbles:true}));")
+                post = "JSON.stringify(window.__calls)"
+            text = capture(ws, f"http://127.0.0.1:{port}/#{view}", dest, w, h, pre, post)
             size = os.path.getsize(dest) if os.path.isfile(dest) else 0
             rec = {"screenshot": dest, "bytes": size, "text_hits": {}}
-            needles = {"dash": ["Today's meetings", "This week", "Join"], "today": ["Today", "Join", "Add as task"],
+            needles = {"dash": ["Today's meetings", "This week", "Join", "Open email"], "today": ["Today", "Join", "Add as task", "Open email"],
                        "upcoming": ["Upcoming", "Join"], "review": ["Weekly review", "Meetings this week", "Done this week"]}[view]
             rec["text_hits"] = {n: n in text for n in needles}
+            if view == "today":
+                rec["open_email_call"] = getattr(capture, "extra", None)
+                rec["text_hits"]["toast after O"] = "classic Outlook" in text
+                rec["text_hits"]["O posted the task id"] = ("b" * 32) in (rec["open_email_call"] or "")
             rec["ok"] = size > 20000 and all(rec["text_hits"].values())
             results[view] = rec
             ok = ok and rec["ok"]

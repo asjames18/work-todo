@@ -309,6 +309,56 @@ def quick_add(body):
     return {"task": t}
 
 
+API_SOURCE_RE = re.compile(r"[^a-z0-9 _.-]")
+
+
+def api_create_task(body):
+    """POST /api/tasks: a task from another program on this PC (for example Live Transcriber's meeting action items).
+    Body: title (required), notes, due (YYYY-MM-DD), due_time (HH:MM, needs due), priority (urgent|high|normal), project_id or project (a name),
+    source (short label, default "api"), external_id (a key from the caller: posting the same source + external_id again returns the first task).
+    Returns (task, duplicate). Notes go under the title on new lines, the same way the app keeps multi-line tasks."""
+    title = str(body.get("title") or "").replace("\r", "").strip()[:2000]
+    if not title:
+        raise ValueError("title is required")
+    notes = str(body.get("notes") or "").replace("\r", "").strip()[:8000]
+    source = API_SOURCE_RE.sub("", str(body.get("source") or "api").lower().strip())[:40] or "api"
+    ext = str(body.get("external_id") or "").strip()[:120]
+    pr = body.get("priority") if body.get("priority") in ("urgent", "high", "normal") else "normal"
+    due = str(body.get("due") or "")
+    if due and not re.fullmatch(r"\d{4}-\d{2}-\d{2}", due):
+        raise ValueError("due must be YYYY-MM-DD")
+    tm = str(body.get("due_time") or "")
+    if tm and not re.fullmatch(r"([01]\d|2[0-3]):[0-5]\d", tm):
+        raise ValueError("due_time must be HH:MM")
+    tm = tm if due else ""
+    with _data_lock:
+        data = load_data()
+        if ext:
+            for x in data["tasks"]:
+                if x.get("source") == source and x.get("external_id") == ext:
+                    return x, True
+        projects = data["projects"]
+        pid = str(body.get("project_id") or "")
+        proj = next((p for p in projects if p.get("id") == pid), None) if pid else None
+        if pid and not proj:
+            raise ValueError("unknown project_id")
+        name = str(body.get("project") or "").strip().lower()
+        if not proj and name:
+            proj = next((p for p in projects if str(p.get("name") or "").strip().lower() == name), None)
+        if not proj:
+            proj = next((p for p in projects if str(p.get("name") or "").strip().lower() == "inbox"), None) or (projects[0] if projects else None)
+        if not proj:
+            proj = {"id": os.urandom(16).hex(), "name": "Inbox", "color": "#7c6cff"}
+            projects.append(proj)
+        t = {"id": os.urandom(16).hex(), "project_id": proj["id"], "title": title + ("\n" + notes if notes else ""), "priority": pr, "due": due,
+             "due_time": tm, "done": False, "created": time.strftime("%Y-%m-%dT%H:%M:%S"), "completed": "", "source": source}
+        if ext:
+            t["external_id"] = ext
+        data["tasks"].append(t)
+        save_data(data)
+    return t, False
+
+
 # ---------------------------------------------------------------- updates (GitHub Releases, wtd_update.py)
 _update = {"last": None, "busy": False, "applied": None}
 
@@ -504,6 +554,14 @@ class Handler(BaseHTTPRequestHandler):
             if not reminder_status().get("running"):
                 start_reminder()
             return self._send(202)
+        if self.path == "/api/tasks":   # another local program creates a task (needs the X-WorkTodo header, 127.0.0.1 only)
+            _last_ping[0] = time.time()
+            try:
+                t, dup = api_create_task(self._json_body())
+            except Exception as e:
+                msg = str(e) if isinstance(e, ValueError) else "bad request"
+                return self._send(400, json.dumps({"error": msg[:300]}).encode("utf-8"))
+            return self._send(200 if dup else 201, json.dumps({"task": t, "duplicate": dup}).encode("utf-8"), extra={"X-Rev": data_rev()})
         if self.path.startswith("/api/ai/"):
             return self._ai()
         if self.path.startswith("/api/email/"):
@@ -573,6 +631,8 @@ class Handler(BaseHTTPRequestHandler):
                 out = {"ok": True}
             elif route == "open":
                 out = email_open(body.get("id"))
+            elif route == "open-task":
+                out = email_open_task(body.get("task_id"))
             elif route == "setup-outlook":
                 out = email_setup_outlook()
             else:
@@ -855,6 +915,10 @@ def email_add(body):
             if t.get("id") == tid:
                 t["source"] = "email"
                 t["email_id"] = eid
+                it = next((x for x in todo_email.load_cache().get("items") or [] if x.get("id") == eid), None)
+                ref = todo_email.email_ref(it)
+                if ref:
+                    t["email_ref"] = ref   # lets "Open email" find the exact message later (read-only)
         todo_email.set_state(new, eid, "added", tid)
         save_data(new)
     return {"data": new, "changes": changes, "undo": undo, "task_id": tid}
@@ -864,10 +928,44 @@ def email_open(eid):
     it = next((x for x in todo_email.load_cache().get("items") or [] if x.get("id") == eid), None)
     if not it or not it.get("entry_id"):
         raise todo_email.EmailError("that email can't be opened from here")
-    r = todo_email.run_outlook("open", WTD_ENTRYID=it["entry_id"])
+    r = todo_email.run_outlook("open", **todo_email.open_env(todo_email.email_ref(it)))
     if r.get("state") != "ok":
         raise todo_email.EmailError("classic Outlook couldn't open it (" + str(r.get("state")) + ")")
     return {"ok": True}
+
+
+def email_open_task(task_id):
+    """'Open email' on a task: shows the email the task came from in classic Outlook. Read-only (Display only).
+    Uses the task's saved email_ref; an older task without one is matched through the cached inbox by its email_id."""
+    task_id = str(task_id or "")
+    with _data_lock:
+        data = load_data()
+        t = next((x for x in data.get("tasks", []) if x.get("id") == task_id), None)
+        if not t:
+            raise todo_email.EmailError("that task no longer exists")
+        ref = t.get("email_ref") if isinstance(t.get("email_ref"), dict) else {}
+        learned = False
+        if not ref.get("entry_id"):
+            it = next((x for x in todo_email.load_cache().get("items") or [] if x.get("id") == t.get("email_id")), None) if t.get("email_id") else None
+            ref2 = todo_email.email_ref(it)
+            if ref2:
+                ref, learned = ref2, True
+        if not ref.get("entry_id") and not ref.get("subject"):
+            raise todo_email.EmailError("this task has no saved link to its email (it was made before 8.2.2 and the email has left your recent inbox)")
+    r = todo_email.run_outlook("open", **todo_email.open_env(ref))
+    st = r.get("state")
+    if st == "not_found":
+        raise todo_email.EmailError("classic Outlook couldn't find that email any more. It may have been moved or deleted")
+    if st != "ok":
+        raise todo_email.EmailError("classic Outlook couldn't open it (" + str(st) + ")")
+    if learned:   # remember the link on an older task so it keeps working after the inbox list moves on
+        with _data_lock:
+            data = load_data()
+            t = next((x for x in data.get("tasks", []) if x.get("id") == task_id), None)
+            if t is not None and not t.get("email_ref"):
+                t["email_ref"] = ref
+                save_data(data)
+    return {"ok": True, "via": r.get("via", "")}
 
 
 def find_outlook():
@@ -1639,6 +1737,9 @@ mark{background:#ffd43b40;color:inherit;border-radius:3px;padding:0 1px}
 .mail.unread .msubj{font-weight:600}
 .mprev{margin-top:3px;color:var(--muted);font-size:12.8px;line-height:1.45;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;word-break:break-word}
 .mail .meta{margin-top:7px}
+.tag.mail{cursor:pointer;border:0;font-family:inherit;font-size:12px;line-height:inherit;padding:3px 9px;color:var(--accent2);background:color-mix(in srgb,var(--accent2) 11%,transparent);transition:background .15s,transform .1s}
+.tag.mail:hover,.tag.mail:focus-visible{background:color-mix(in srgb,var(--accent2) 22%,transparent);outline:none} .tag.mail:active{transform:scale(.97)}
+.tag.mail.busy{opacity:.6;pointer-events:none}
 .tag.why{color:var(--code);background:#4fc3ff14} .tag.imp{color:var(--high);background:#ffa94d18} .tag.ok{color:var(--ok);background:#3ddc9718}
 .macts{display:flex;gap:4px;align-items:center;flex:none;align-self:center}
 .mlink{background:none;border:0;color:var(--accent2);font-size:12.5px;cursor:pointer;padding:5px 8px;border-radius:8px;display:inline-flex;gap:5px;align-items:center}
@@ -2094,6 +2195,7 @@ function taskCard(t){
     const ti=el("input"); ti.type="time"; ti.value=t.due_time||""; ti.onchange=()=>{t.due_time=ti.value||""; commit();}; tm.append(ti); meta.append(tm);
     const clr=el("button","ibtn",ICON.x); clr.title="Clear due date and time"; clr.style.padding="2px"; clr.onclick=()=>{t.due="";t.due_time="";commit();}; meta.append(clr);}
   if(t.repeat){const rp=el("span","tag rep",ICON.repeat.replace("<svg ",'<svg width="12" height="12" ')); rp.append(document.createTextNode(repLabel(t.repeat))); rp.title="Repeats (Y to change)"; rp.onclick=()=>openRepeat(t); meta.append(rp);}
+  if(hasEmail(t))meta.append(mailChip(t,12));
   const ct=calTag(t); if(ct)meta.append(ct);
   if(+t.focus_min){const fm=el("span","tag fm",ICON.timer.replace("<svg ",'<svg width="12" height="12" ')); fm.append(document.createTextNode(fmtMin(+t.focus_min))); fm.title="Focused time on this task"; meta.append(fm);}
   body.append(ttl,meta);
@@ -2323,10 +2425,10 @@ function closeModal(){modalKeys=null; $("#modalBack").hidden=true; $("#modal").i
 $("#modalBack").addEventListener("mousedown",e=>{if(e.target.id==="modalBack")closeModal();});
 const SHORTCUTS=[
   ["Anywhere",[["Ctrl+N or N","New task"],["Ctrl+Shift+N or Shift+N","New note"],["Ctrl+F or /","Search"],["?","Show these shortcuts"],["Ctrl+,","Reminders & settings"],["Ctrl+Z","Undo delete, complete or an AI change"],["Ctrl+Shift+A","Ask AI to add a task"],["Esc","Close, cancel or clear"]]],
-  ["Dashboard",[["G then D or Ctrl+D","Dashboard: overall view of today and this week (opens first)"],["B","Brief me with AI (on the dashboard)"],["R","Refresh inbox, meetings and brief"],["M or G then M","Refresh meetings and jump to them (Today, Upcoming, Dashboard or Weekly review)"],["Enter (on a meeting)","Join the online meeting"],["A (on a meeting)","Add a prep or follow-up task"],["J or K","Select a task or meeting"],["X","Mark the selected task done"],["Enter","Open the selected task in its project"]]],
+  ["Dashboard",[["G then D or Ctrl+D","Dashboard: overall view of today and this week (opens first)"],["B","Brief me with AI (on the dashboard)"],["R","Refresh inbox, meetings and brief"],["M or G then M","Refresh meetings and jump to them (Today, Upcoming, Dashboard or Weekly review)"],["Enter (on a meeting)","Join the online meeting"],["A (on a meeting)","Add a prep or follow-up task"],["J or K","Select a task or meeting"],["X","Mark the selected task done"],["Enter","Open the selected task in its project"],["Shift+O","Open the email the selected task came from"]]],
   ["New in v8",[["Ctrl+Alt+N","Quick add a task from anywhere in Windows"],["F","Focus timer on the selected task"],["Shift+F","Pause / resume the focus timer"],["Ctrl+Shift+F","Stop the timer and log the time"],["Y","Repeat the selected task"],["G then W","Weekly review ([ and ] change week, A = AI recap; meetings and time spent are included)"],["Ctrl+Shift+E","Back up everything to a file"],["Ctrl+Shift+O","Restore from a backup"],["Ctrl+Shift+L","Light / dark theme"],["Ctrl+Shift+K","Next accent colour"],["C","Hide / show the Get set up checklist (dashboard)"],["Ctrl+Shift+U","Install an available update"],["T","Take the tour (in this list)"]]],
   ["Go to",[["G then A","All projects"],["G then T","Today"],["G then U","Upcoming"],["G then O","Overdue"],["G then N","Notes"],["G then I","AI suggestions"],["G then E","Email inbox"],["Ctrl+1 … Ctrl+9","Project 1 to 9 (sidebar order)"],["Shift+P","New project"]]],
-  ["Selected task",[["J or ↓","Next task or meeting"],["K or ↑","Previous task or meeting"],["X","Mark done / not done"],["E or Enter","Edit the text"],["P","Change priority"],["D","Pick a due date"],["T","Due today"],["C","Add to / remove from your Outlook calendar"],["Delete","Delete (you can undo)"],["H","Show or hide completed"]]],
+  ["Selected task",[["J or ↓","Next task or meeting"],["K or ↑","Previous task or meeting"],["X","Mark done / not done"],["E or Enter","Edit the text"],["P","Change priority"],["D","Pick a due date"],["T","Due today"],["O","Open the email this task came from (classic Outlook)"],["C","Add to / remove from your Outlook calendar"],["Delete","Delete (you can undo)"],["H","Show or hide completed"]]],
   ["Typing & Windows",[["Enter","Add the task"],["Shift+Enter","New line in a task"],["Ctrl+Enter","Save a note, or Add in the AI confirm card"],["Ctrl+Shift+Space","Start or stop voice in Ask AI"],["Win+H","Windows voice typing in any box"],["Ctrl+Alt+T","Open Work To-Do from anywhere in Windows"]]],
   ["Email",[["R","Refresh the inbox"],["J or K","Next / previous email"],["A or Enter","Add as task (opens the confirm card)"],["X or Delete","Dismiss (you can undo)"],["O","Open in classic Outlook"],["Ctrl+V","Paste an email to make a task"],["Ctrl+Enter","Make a task from the paste box"]]]];
 function openShortcuts(){const m=openModal('<div class="mh"><div class="logo"><svg viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round"><rect x="2.5" y="6" width="19" height="12" rx="2.5"/><path d="M6.5 10h.01M10 10h.01M13.5 10h.01M17 10h.01M7.5 14h9"/></svg></div><h2>Keyboard shortcuts</h2></div><div class="kgrid" id="kgrid"></div><div class="mfoot">Press <kbd>?</kbd> any time to see this list · <kbd>Esc</kbd> closes it<span style="margin-left:auto"><button type="button" class="btn sm" id="kTour">Take the tour</button> <kbd>T</kbd></span></div>');
@@ -2674,6 +2776,11 @@ async function dismissEmail(it,card){const go2=async()=>{try{await emPost("state
     snack("Dismissed: "+(it.subject||"email").slice(0,50),()=>emState(it,"undismiss"));}catch(e){toast(e.message);}};
   if(card&&em.filter==="new"){card.classList.add("leaving"); setTimeout(go2,280);} else go2();}
 async function emState(it,op){try{await emPost("state",{id:it.id,op}); it.state="new"; renderEmailItem(); if(view==="email")renderEmail(); toast("Restored");}catch(e){toast(e.message);}}
+const hasEmail=t=>!!(t&&(t.email_ref||t.email_id||t.source==="email"));
+async function openTaskEmail(t,btn){if(btn)btn.classList.add("busy"); toast("Opening the email in classic Outlook\u2026");
+  try{await emPost("open-task",{task_id:t.id});}catch(e){toast(e.message);} if(btn)btn.classList.remove("busy");}
+function mailChip(t,size){const b=el("button","tag mail",ICON.ext.replace("<svg ",'<svg width="'+size+'" height="'+size+'" ')); b.type="button"; b.append(document.createTextNode("Open email"));
+  b.title="Open the email this task came from, in classic Outlook (O)"; b.onclick=e=>{e.stopPropagation(); openTaskEmail(t,b);}; return b;}
 async function openInOutlook(it){toast("Opening in Outlook…"); try{await emPost("open",{id:it.id});}catch(e){toast(e.message);}}
 async function setupOutlook(){try{await emPost("setup-outlook",{}); setEmStat("Classic Outlook is opening. Sign in with your work account, wait for your Inbox, then press R here.");}catch(e){toast(e.message);}}
 async function importFile(file){if(!file)return; const ext=(file.name.split(".").pop()||"").toLowerCase();
@@ -2771,7 +2878,7 @@ function dTaskRow(t,right,rcls){const r=el("div","drow"+(dash.sel===t.id?" sel":
   const m=el("div","dm"); const p=proj(t.project_id);
   if(t.priority!=="normal")m.append(el("span","badge b-"+t.priority,t.priority));
   if(p){const g=el("span","tag"); const d=el("span","dot"); d.style.background=p.color; g.append(d,document.createTextNode(p.name)); m.append(g);}
-  if(t.source==="email"){const g=el("span","tag",ICON.mail.replace("<svg ",'<svg width="11" height="11" ')); g.append(document.createTextNode("Email")); m.append(g);}
+  if(hasEmail(t))m.append(mailChip(t,11));
   if(t.repeat){const g=el("span","tag rep",ICON.repeat.replace("<svg ",'<svg width="11" height="11" ')); g.append(document.createTextNode(repLabel(t.repeat))); m.append(g);}
   if(t.calendar&&t.calendar.entry_id){const g=el("span","tag oncal"); g.textContent="On calendar · "+hm12(new Date(t.calendar.start)); m.append(g);}
   tx.append(m); r.append(ck,tx);
@@ -2926,6 +3033,7 @@ function dashKey(e,k){
     if(k==="a"||k==="A"){e.preventDefault(); calToTask(mt); return;} return;}
   const row=document.querySelector("#dashView .drow.sel"), t=row&&data.tasks.find(x=>x.id===row.dataset.id); if(!t)return;
   if(k==="x"||k===" "){e.preventDefault(); dToggle(t,row); return;}
+  if(k==="O"){e.preventDefault(); if(hasEmail(t))openTaskEmail(t); else toast("This task didn't come from an email"); return;}
   if(k==="Enter"||k==="o"){e.preventDefault(); openTask(t); return;}}
 
 /* ---------- v8.2: Outlook calendar (Today, Upcoming week, dashboard, weekly review) ---------- */
@@ -3539,6 +3647,7 @@ document.addEventListener("keydown",e=>{
   if(mt){if(k==="Enter"||k==="o"){e.preventDefault(); if(mt.join_url)calJoin(mt); else toast("This meeting has no online join link"); return;}
     if(k==="a"||k==="A"){e.preventDefault(); calToTask(mt); return;} return;}
   const t=selT(), card=selCard(); if(!t||!card)return;
+  if(k==="o"||k==="O"){e.preventDefault(); if(hasEmail(t))openTaskEmail(t); else toast("This task didn't come from an email"); return;}
   if(k==="x"||k===" "){e.preventDefault(); toggleDone(t,card); return;}
   if(k==="e"||k==="Enter"){e.preventDefault(); const tt=card.querySelector(".ttl"); tt.focus(); const r=document.createRange(); r.selectNodeContents(tt); r.collapse(false); const s=getSelection(); s.removeAllRanges(); s.addRange(r); return;}
   if(k==="p"){t.priority=PRI[(PRI.indexOf(t.priority)+2)%3]; commit(); toast("Priority: "+t.priority); return;}

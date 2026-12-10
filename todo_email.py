@@ -498,13 +498,36 @@ def fetch_inbox(settings, runner=None):
             continue
         rec = _record(it.get("subject"), it.get("sender"), it.get("sender_email"), it.get("received"), it.get("to"), it.get("cc"),
                       it.get("body"), "outlook", it.get("importance") or 1, entry_id=it.get("entry_id"))
-        rec.update(entry_id=str(it.get("entry_id") or ""), why=why, unread=bool(it.get("unread")))
+        rec.update(entry_id=str(it.get("entry_id") or ""), store_id=str(res.get("store_id") or ""), why=why, unread=bool(it.get("unread")))
         items.append(rec)
         if len(items) >= settings["max"]:
             break
     items.sort(key=lambda x: x.get("received") or "", reverse=True)
     status.update(scanned=res.get("scanned", 0), found=len(items), identity_known=ident["known"])
     return {"items": items, "status": status, "me": {"name": me.get("name", ""), "smtp": list(dict.fromkeys(me.get("smtp") or []))[:4]}, "fetched": now}
+
+
+def email_ref(it):
+    """What a task remembers about the Outlook email it came from, so 'Open email' works later: the EntryID/StoreID (exact),
+    plus subject, sender and received time (to find the mail again if it was moved). Returns {} when there is no Outlook id."""
+    if not isinstance(it, dict) or not it.get("entry_id"):
+        return {}
+    ref = {"entry_id": str(it.get("entry_id"))[:1024], "subject": str(it.get("subject") or "")[:300],
+           "sender": str(it.get("sender") or "")[:160], "sender_email": str(it.get("sender_email") or "")[:300],
+           "received": str(it.get("received") or "")[:32]}
+    if it.get("store_id"):
+        ref["store_id"] = str(it.get("store_id"))[:1024]
+    return ref
+
+
+def open_env(ref):
+    """Environment for outlook_mail.ps1 'open' from a task's email_ref. Only plain strings; the script validates the ids."""
+    env = {}
+    for k, name in (("entry_id", "WTD_ENTRYID"), ("store_id", "WTD_STOREID"), ("subject", "WTD_SUBJECT"), ("received", "WTD_RECEIVED")):
+        if ref.get(k):
+            env[name] = str(ref[k])
+    env["WTD_SENDER"] = str(ref.get("sender") or ref.get("sender_email") or "")
+    return env
 
 
 def public_item(it):

@@ -158,6 +158,21 @@ def _code_files(app_src):
     return out
 
 
+def purge_pycache(app_dir, log=None):
+    """Delete every __pycache__ under the app folder so the next start compiles the new code (never trusts an old .pyc)."""
+    n = 0
+    for cur, dirs, _files in os.walk(app_dir):
+        dirs[:] = [d for d in dirs if d not in P.DATA_NAMES]
+        for d in list(dirs):
+            if d == "__pycache__":
+                shutil.rmtree(os.path.join(cur, d), ignore_errors=True)
+                dirs.remove(d)
+                n += 1
+    if log:
+        log(f"cleared {n} bytecode cache folder(s)")
+    return n
+
+
 def apply(info, app_dir=None, opener=None, log=None):
     """Install the release described by info (from check()). Returns {"version", "backup", "files"}. Rolls back on failure."""
     log = log or (lambda m: None)
@@ -202,6 +217,7 @@ def apply(info, app_dir=None, opener=None, log=None):
             shutil.copy2(os.path.join(src, rel), dst)
             written.append((rel, existed))
         log(f"installed {len(files)} files")
+        purge_pycache(app_dir, log)
         return {"version": info.get("tag"), "backup": backup, "files": len(files), "verified": bool(expected), "sha256": got}
     except Exception as e:
         if backup and os.path.isdir(backup):

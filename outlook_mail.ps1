@@ -1,6 +1,6 @@
 # Work To-Do: read-only bridge to classic Outlook (COM). Called by todo.pyw with a timeout.
 # It NEVER sends, moves, deletes, flags, marks read or saves anything. It only reads Inbox headers + a short preview.
-# Inputs come from environment variables (never pasted into the script): WTD_ACTION, WTD_DAYS, WTD_SCAN, WTD_ENTRYID, WTD_MSGPATH.
+# Inputs come from environment variables (never pasted into the script): WTD_ACTION, WTD_DAYS, WTD_SCAN, WTD_ENTRYID, WTD_STOREID, WTD_SUBJECT, WTD_RECEIVED, WTD_SENDER, WTD_MSGPATH.
 # Output: one JSON line on stdout.
 $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
@@ -51,6 +51,7 @@ try {
     $items.Sort('[ReceivedTime]', $true)
     $found = $items.Restrict("@SQL=""urn:schemas:httpmail:datereceived"" >= '$since'")
     $found.Sort('[ReceivedTime]', $true)
+    $storeId = ''; try { $storeId = [string]$inbox.StoreID } catch {}
     $out = @(); $n = 0
     foreach ($it in $found) {
       if ($n -ge $scan) { break }; $n++
@@ -69,13 +70,48 @@ try {
         }
       } catch { }
     }
-    Out-Json @{ state = 'ok'; me = $me; items = $out; scanned = $n; days = $days }
+    Out-Json @{ state = 'ok'; me = $me; items = $out; scanned = $n; days = $days; store_id = $storeId }
   } elseif ($action -eq 'open') {
-    $id = $env:WTD_ENTRYID
-    if ($id -notmatch '^[0-9A-Fa-f]{20,1024}$') { Out-Json @{ state = 'error'; error = 'bad id' }; exit 0 }
-    $m = $ns.GetItemFromID($id)
-    $m.Display()   # opens the email in its own Outlook window; changes nothing
-    Out-Json @{ state = 'ok' }
+    # Opens ONE existing email in its own Outlook window (Display). Read-only: nothing is sent, moved, flagged, marked read or deleted.
+    # Found by EntryID (+ StoreID); if that no longer resolves (the mail was moved), by exact subject (+ received time / sender) in the Inbox and its folders.
+    $id = $env:WTD_ENTRYID; $sid = $env:WTD_STOREID
+    $m = $null; $via = ''
+    if ($id -and $id -notmatch '^[0-9A-Fa-f]{20,1024}$') { Out-Json @{ state = 'error'; error = 'bad id' }; exit 0 }
+    if ($id) {
+      try {
+        if ($sid -match '^[0-9A-Fa-f]{20,1024}$') { $m = $ns.GetItemFromID($id, $sid) } else { $m = $ns.GetItemFromID($id) }
+        if ($m) { $via = 'id' }
+      } catch { $m = $null }
+    }
+    if (-not $m -and $env:WTD_SUBJECT) {
+      $subj = [string]$env:WTD_SUBJECT
+      $want = $null; try { if ($env:WTD_RECEIVED) { $want = [datetime]::Parse($env:WTD_RECEIVED) } } catch {}
+      $sndr = [string]$env:WTD_SENDER
+      $folders = @($ns.GetDefaultFolder(6))
+      try { $n0 = 0; foreach ($sf in $ns.GetDefaultFolder(6).Folders) { if ($n0 -ge 40) { break }; $n0++; $folders += $sf } } catch {}
+      foreach ($fo in $folders) {
+        if ($m) { break }
+        try {
+          $flt = "[Subject] = '" + $subj.Replace("'", "''") + "'"
+          $cands = $fo.Items.Restrict($flt)
+          $best = $null; $k = 0
+          foreach ($c in $cands) {
+            if ($k -ge 50) { break }; $k++
+            try {
+              if ($c.Class -ne 43) { continue }
+              $okTime = $true; if ($want) { $okTime = [math]::Abs(($c.ReceivedTime - $want).TotalMinutes) -le 5 }
+              $okFrom = $true; if ($sndr) { $okFrom = ([string]$c.SenderName -eq $sndr) -or ([string]$c.SenderEmailAddress -eq $sndr) }
+              if ($okTime -and $okFrom) { $best = $c; break }
+              if (-not $best -and -not $want -and -not $sndr) { $best = $c }
+            } catch {}
+          }
+          if ($best) { $m = $best; $via = 'search' }
+        } catch {}
+      }
+    }
+    if (-not $m) { Out-Json @{ state = 'not_found' }; exit 0 }
+    $m.Display()
+    Out-Json @{ state = 'ok'; via = $via }
   } elseif ($action -eq 'msg') {
     $path = $env:WTD_MSGPATH
     if (-not $path -or -not (Test-Path -LiteralPath $path)) { Out-Json @{ state = 'error'; error = 'file not found' }; exit 0 }
