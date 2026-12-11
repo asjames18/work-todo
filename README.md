@@ -25,7 +25,8 @@ The ready-made installer can set up Python if it is missing, and it can optional
 - **Themes** — Light and dark, with six accent colours.
 - **Keyboard shortcuts and a first-run tour** — Press `?` in the app for the full list. A global quick-add shortcut (`Ctrl+Alt+N`) works even when the window is closed.
 - **Optional voice input** — Speak a task and it is transcribed on this PC with Whisper. If [Live Transcriber](https://github.com/asjames18/live-transcriber) is already installed, Work To-Do can reuse that speech engine.
-- **Optional classic Outlook inbox** — Read-only. You can turn an email into a task; nothing is sent, moved, deleted or marked read.
+- **Optional classic Outlook inbox and calendar** — Read-only. You can turn an email into a task, open the original email from the task (**Open email**), see today's meetings with Join links, and turn a meeting into a task; nothing is sent, moved, deleted or marked read.
+- **Local task API** — Other programs on this PC can add tasks with `POST /api/tasks` (see below).
 - **Optional AI suggestions** — Off until you enable them. Built-in rules run on this PC with no network. An OpenAI-compatible provider such as OpenRouter can be used if you set it up. Suggested changes are shown for you to confirm.
 - **In-app updates** — Installed copies can check GitHub Releases, verify the SHA-256, back up the current app folder and roll back if something fails.
 
@@ -35,18 +36,52 @@ The ready-made installer can set up Python if it is missing, and it can optional
 | --- | --- | --- |
 | ![Setup wizard](docs/screenshot-wizard.png) | ![Weekly review](docs/screenshot-review.png) | ![Light theme](docs/screenshot-light.png) |
 
+## What's new in 8.2.2: Open email, a task API, and the stale-code fix
+
+- **Open email** on tasks made from an email. Such tasks remember the Outlook message (its EntryID and store, plus subject, sender and received time as a fallback). Click the **Open email** chip on the task, or select it and press **O** (**Shift+O** on the dashboard). It shows the message in classic Outlook and changes nothing. If the message was moved, it is found again by subject, received time and sender. Tasks made before 8.2.2 are matched through the recent-inbox cache; if that has moved on, the app tells you instead of guessing.
+- **A documented local task API**, `POST /api/tasks` (below), so other programs on this PC, such as Live Transcriber, can add tasks.
+- **Stale-code fix.** 8.2.1 kept running 8.1.0 bytecode on some PCs because the setup zip gave every file the same date, so Python trusted an old cached `.pyc`. The setup zip now keeps each file's real modified time, and both the installer and the in-app updater delete every `__pycache__` folder under `app\` when they install (data is never touched).
+
+## Local API: create a task from another program
+
+Work To-Do's server listens on `127.0.0.1:48231` only. To add a task while the app is running:
+
+```
+POST http://127.0.0.1:48231/api/tasks
+X-WorkTodo: 1
+Content-Type: application/json
+
+{"title": "Send the revised budget to Dana", "notes": "From the 3 PM sync", "due": "2026-12-18", "due_time": "09:30",
+ "priority": "high", "project": "Meetings", "source": "live-transcriber", "external_id": "meeting-2026-12-10-1500#2"}
+```
+
+| Field | Required | Meaning |
+| --- | --- | --- |
+| `title` | yes | Task text, up to 2000 characters |
+| `notes` | no | Extra lines kept under the title (the app stores multi-line titles) |
+| `due` | no | `YYYY-MM-DD` |
+| `due_time` | no | `HH:MM`, 24-hour; ignored unless `due` is set |
+| `priority` | no | `urgent`, `high` or `normal` (default `normal`) |
+| `project_id` or `project` | no | A project id, or a project name (case-insensitive). If neither matches, the project named "Inbox" is used, else the first project; an Inbox project is created if there are none. An unknown `project_id` is an error |
+| `source` | no | Short label stored on the task, lower-case letters, digits, space, `_ . -` (default `api`) |
+| `external_id` | no | Your own key. Posting the same `source` + `external_id` again creates nothing and returns the first task, so retries are safe |
+
+Responses are JSON. `201 {"task": {...}, "duplicate": false}` when created, `200 {"task": {...}, "duplicate": true}` for a repeat of an `external_id`, `400 {"error": "..."}` for bad input (for example `title is required`), and `403` when the `X-WorkTodo: 1` header is missing or the `Host` header isn't `127.0.0.1:48231` or `localhost:48231`. There are no CORS headers, so web pages can't call it. An open window picks the new task up within about 5 seconds. If the app isn't running, the connection is refused, so start it first (it opens with `Ctrl+Alt+T`).
+
+(`POST /api/quick-add` also exists for the quick-add box; it needs a `project_id`.)
+
 ## Download
 
 The installer is the supported way to install Work To-Do:
 
-- [Latest GitHub release](https://github.com/asjames18/work-todo/releases/latest) — `WorkToDo-Setup-8.0.2.zip`
+- [Latest GitHub release](https://github.com/asjames18/work-todo/releases/latest) — `WorkToDo-Setup-8.2.2.zip`
 - [melanatedintech.com/apps](https://melanatedintech.com/apps)
 
-Current release: **8.0.2**. The zip is 189 KB. Tested on Windows 11.
+Current release: **8.2.2**. The zip is 217 KB. Tested on Windows 11.
 
 ## Install
 
-1. Download `WorkToDo-Setup-8.0.2.zip` and open it.
+1. Download `WorkToDo-Setup-8.2.2.zip` and open it.
 2. Double-click `Install-WorkToDo.cmd`. If you run it from inside the zip, it unpacks itself first. Extracting the zip first also works.
 3. If Windows SmartScreen says "Windows protected your PC", click **More info**, then **Run anyway**. The installer is not code-signed.
 4. If Python 3.10 or newer is missing, the installer can install Python 3.13.17 for your account from python.org (the download's SHA-256 and signature are checked; no administrator account is required).
@@ -59,19 +94,19 @@ To uninstall, double-click `Uninstall-WorkToDo.cmd` or use **Start menu > Uninst
 
 ## Verify the SHA-256
 
-The SHA-256 of `WorkToDo-Setup-8.0.2.zip` is:
+The SHA-256 of `WorkToDo-Setup-8.2.2.zip` is:
 
 ```
-690429c47931433382bb09df75c61dd14bf0198a88a252c983f3297b4164d273
+7a2ed2293800d78d259ffbf9035779aaeaf41a4e5b62f9b407627c55ea09fb5b
 ```
 
 On Windows, open Command Prompt in the folder that contains the zip and run:
 
 ```bat
-certutil -hashfile WorkToDo-Setup-8.0.2.zip SHA256
+certutil -hashfile WorkToDo-Setup-8.2.2.zip SHA256
 ```
 
-The hash should match the value above and the `WorkToDo-Setup-8.0.2.zip.sha256` file attached to the [release](https://github.com/asjames18/work-todo/releases/latest). If it does not match, do not run the installer.
+The hash should match the value above and the `WorkToDo-Setup-8.2.2.zip.sha256` file attached to the [release](https://github.com/asjames18/work-todo/releases/latest). If it does not match, do not run the installer.
 
 ## System requirements
 
@@ -127,7 +162,7 @@ To build the installer zip:
 python packaging\build_dist.py . dist
 ```
 
-This writes `dist\WorkToDo-Setup-8.0.2.zip` and `dist\WorkToDo-Setup-8.0.2.zip.sha256`. The packager refuses to build if packed files contain API keys or personal strings. Scripts are converted to CRLF. The zip layout is `app\`, `installer\`, `Install-WorkToDo.cmd`, `Uninstall-WorkToDo.cmd` and `README.md`.
+This writes `dist\WorkToDo-Setup-8.2.2.zip` and `dist\WorkToDo-Setup-8.2.2.zip.sha256`. The packager refuses to build if packed files contain API keys or personal strings. Scripts are converted to CRLF. The zip layout is `app\`, `installer\`, `Install-WorkToDo.cmd`, `Uninstall-WorkToDo.cmd` and `README.md`.
 
 Useful environment variables when running from source:
 
